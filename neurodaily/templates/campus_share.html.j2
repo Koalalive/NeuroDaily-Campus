@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN" class="editorial-campus">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>共享日报 · 神通寰宇</title>
+  <link rel="icon" href="/campus-assets/logo.png" type="image/png">
+  <link rel="stylesheet" href="/campus-assets/campus.css">
+  <style>.editorial-campus { {% include "editorial_theme.css.j2" %} }</style>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/">
+      <img src="/campus-assets/logo.png" width="44" height="44" alt="">
+      <span><strong>神通寰宇</strong><small>NeuroDaily 校园版</small></span>
+    </a>
+  </header>
+  <main class="auth-layout">
+    <div class="auth-intro">
+      <img src="/campus-assets/logo.png" width="160" height="160" alt="">
+      <h2>共享研究日报</h2>
+      <p>阅读同学共享的研究动态。</p>
+    </div>
+    <section class="auth-panel" aria-labelledby="share-title">
+      {% if reports is not none %}
+        <h1 id="share-title">共享日报</h1>
+        {% if reports %}
+          <a class="button" href="/share/reports/{{ reports[0].filename }}">阅读最新日报</a>
+          <ul class="shared-reports">
+            {% for report in reports %}
+              <li><a href="/share/reports/{{ report.filename }}">{{ report.time }}</a></li>
+            {% endfor %}
+          </ul>
+          <p>北京时间</p>
+        {% else %}
+          <p>暂时没有可阅读的日报。</p>
+        {% endif %}
+        <form method="post" action="/share/close">
+          <button type="submit">退出共享阅读</button>
+        </form>
+      {% else %}
+        <h1 id="share-title">使用邀请码</h1>
+        {% if error %}<p class="auth-error" role="alert">{{ error }}</p>{% endif %}
+        <form method="post" action="/share/open">
+          <label for="code">日报邀请码</label>
+          <input id="code" name="code" required maxlength="24" autocomplete="off"
+                 autocapitalize="none" spellcheck="false">
+          <button type="submit">查看日报</button>
+        </form>
+        <div class="auth-switch"><a href="/">返回登录</a></div>
+      {% endif %}
+    </section>
+  </main>
+</body>
+</html>

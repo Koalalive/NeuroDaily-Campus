@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN" class="editorial-campus">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>神通寰宇 · 校园版</title>
+  <link rel="icon" href="/campus-assets/logo.png" type="image/png">
+  <link rel="stylesheet" href="/campus-assets/campus.css">
+  <style>
+    .editorial-campus {
+      {% include "editorial_theme.css.j2" %}
+    }
+  </style>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/">
+      <img src="/campus-assets/logo.png" width="44" height="44" alt="">
+      <span><strong>神通寰宇</strong><small>NeuroDaily 校园版</small></span>
+    </a>
+  </header>
+  <main class="auth-layout">
+    <div class="auth-intro">
+      <img src="/campus-assets/logo.png" width="256" height="256" alt="">
+      <h2>研究动态<br>
+        个人工作台</h2>
+      <p>跟踪论文、临床试验和行业进展，生成自己的研究日报。</p>
+    </div>
+    <section class="auth-panel" aria-labelledby="auth-title">
+      <h1 id="auth-title">{% if register %}创建账户{% else %}登录个人控制台{% endif %}</h1>
+      {% if local_auth %}
+        {% if auth_error %}<p class="auth-error" role="alert">{{ auth_error }}</p>{% endif %}
+        <form method="post" action="{{ '/auth/register' if register else '/auth/login' }}">
+          <label for="username">用户名</label>
+          <input id="username" name="username" value="{{ username }}" autocomplete="username"
+                 autocapitalize="none" spellcheck="false" maxlength="32" required
+                 {% if register %}pattern="[A-Za-z0-9][A-Za-z0-9._\-]{2,31}" aria-describedby="username-hint"{% endif %}>
+          {% if register %}<small id="username-hint">3–32 位字母、数字或 . _ -，以字母或数字开头。</small>{% endif %}
+          <label for="password">密码</label>
+          <input id="password" name="password" type="password"
+                 autocomplete="{{ 'new-password' if register else 'current-password' }}" maxlength="{{ password_max }}" required
+                 {% if register %}minlength="{{ password_min }}" aria-describedby="password-hint"{% endif %}>
+          {% if register %}<small id="password-hint">{{ password_min }}–{{ password_max }} 个字符。</small>{% endif %}
+          <button type="submit">{{ '创建并登录' if register else '登录' }}</button>
+        </form>
+        <div class="auth-switch">
+          {% if register %}已有账户？ <a href="/">返回登录</a>
+          {% else %}还没有账户？ <a href="/auth/register">创建账户</a>{% endif %}
+        </div>
+      {% else %}
+        <a class="button" href="/auth/login">使用 jAccount 登录</a>
+      {% endif %}
+      <div class="auth-switch"><a href="/share">使用邀请码查看日报</a></div>
+    </section>
+  </main>
+</body>
+</html>

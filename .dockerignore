@@ -1,0 +1,15 @@
+.git
+.venv
+__pycache__
+*.pyc
+output/
+competition/
+config/profiles/
+config/email.json
+config/ai_summary.json
+config/webhooks.json
+config/config.json
+config/ui.json
+**/.settings-*.json
+.env
+.env.*

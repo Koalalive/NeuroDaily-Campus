@@ -1,0 +1,43 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.DS_Store
+
+# runtime output: generated reports, history DB, and logs are personal data
+output/
+
+# machine-generated config with local absolute paths (regenerate via `config init`)
+config/config.json
+scripts/*.plist
+
+# personal email config (may reference credentials)
+config/email.json
+
+# competition submission materials (private, never commit)
+competition/
+
+# user-created config profiles
+config/profiles/
+
+# personal webhook URLs
+config/webhooks.json
+
+# personal AI summary config + key
+config/ai_summary.json
+
+# alternate local environment and user-interface settings
+.env
+.env.*
+!.env.example
+config/ui.json
+.settings-*.json
+
+# desktop / Tauri build artifacts
+build/
+dist/
+desktop/tauri/node_modules/
+desktop/tauri/src-tauri/target/
+desktop/tauri/src-tauri/binaries/
+desktop/tauri/src-tauri/gen/

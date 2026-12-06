@@ -1,0 +1,479 @@
+{
+  "version": 2,
+  "profile": "nolan-williams-stanford",
+  "disciplines": [
+    {
+      "name": "Transcranial Magnetic Stimulation",
+      "arxiv_cats": [],
+      "mesh_terms": [],
+      "bio_cats": [],
+      "keywords": [
+        "Transcranial Magnetic Stimulation"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "Deep Brain Stimulation and Movement Disorders",
+      "arxiv_cats": [
+        "q-bio.NC"
+      ],
+      "mesh_terms": [],
+      "bio_cats": [
+        "neuroscience"
+      ],
+      "keywords": [
+        "Deep Brain Stimulation and Movement Disorders"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "Major Depression",
+      "arxiv_cats": [],
+      "mesh_terms": [
+        "Psychiatry"
+      ],
+      "bio_cats": [
+        "psychiatry"
+      ],
+      "keywords": [
+        "Major Depression"
+      ],
+      "enabled": true
+    },
+    {
+      "name": "Electroconvulsive Therapy",
+      "arxiv_cats": [],
+      "mesh_terms": [],
+      "bio_cats": [],
+      "keywords": [
+        "Electroconvulsive Therapy"
+      ],
+      "enabled": true
+    }
+  ],
+  "global_keywords": [
+    "Transcranial Magnetic Stimulation",
+    "Deep Brain Stimulation and Movement Disorders",
+    "Major Depression",
+    "Electroconvulsive Therapy",
+    "Cognition",
+    "Neuromodulation",
+    "Deep brain stimulation",
+    "Physical medicine and rehabilitation",
+    "Major depressive disorder",
+    "Prefrontal cortex",
+    "Brain stimulation",
+    "Obsessive-Compulsive Spectrum Disorders"
+  ],
+  "sources": {
+    "journal": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 2
+    },
+    "pubmed": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 2
+    },
+    "biorxiv": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 2
+    },
+    "arxiv": {
+      "enabled": false,
+      "max_results": 0,
+      "lookback_days": 2
+    },
+    "trials": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 7,
+      "query": ""
+    },
+    "policy": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 2,
+      "feed_kinds": {
+        "https://www.nature.com/subjects/neuroscience.rss": "paper",
+        "https://www.nature.com/subjects/psychiatric-disorders.rss": "paper",
+        "https://www.nature.com/mp.rss": "paper",
+        "https://www.nature.com/nm.rss": "paper",
+        "https://www.nature.com/npjmentalhealth.rss": "paper",
+        "https://www.nature.com/natmentalhealth.rss": "paper",
+        "https://www.science.org/rss/news_current.xml": "news",
+        "https://www.psychiatryonline.org/action/showFeed?type=etoc&feed=rss&jc=ajp": "paper",
+        "https://www.thelancet.com/rssfeed/lanpsy_current.xml": "paper",
+        "https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/press-releases/rss.xml": "funding"
+      }
+    },
+    "fda_drugs": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 2
+    },
+    "fda_devices": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 2
+    },
+    "europe_pmc": {
+      "enabled": false,
+      "max_results": 0,
+      "lookback_days": 2,
+      "query": ""
+    },
+    "openalex": {
+      "enabled": false,
+      "max_results": 0,
+      "lookback_days": 2,
+      "query": ""
+    },
+    "gdelt": {
+      "enabled": false,
+      "max_results": 0,
+      "lookback_days": 2,
+      "query": ""
+    },
+    "nih_brain": {
+      "enabled": false,
+      "max_results": 0,
+      "lookback_days": 7,
+      "query": ""
+    },
+    "crossref": {
+      "enabled": false,
+      "max_results": 0,
+      "lookback_days": 2
+    },
+    "conferences": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 365
+    },
+    "google_news_zh": {
+      "enabled": true,
+      "max_results": 0,
+      "lookback_days": 2,
+      "queries": [
+        "脑科学 OR 神经科学",
+        "脑机接口",
+        "脑电 研究",
+        "脑磁图",
+        "功能磁共振",
+        "神经影像"
+      ]
+    }
+  },
+  "output": {
+    "dir": "/tmp/neurodaily-demo-output",
+    "filename_format": "demo_%Y-%m-%d.html",
+    "open_on_finish": false,
+    "seen_dedup": false,
+    "topic_map": true
+  },
+  "scheduled": {
+    "enabled": true,
+    "hour": 8,
+    "minute": 0,
+    "launchd": {
+      "label": "com.neurodaily.daily",
+      "stdout": "output/launchd_stdout.log",
+      "stderr": "output/launchd_stderr.log"
+    },
+    "on_this_day": {
+      "enabled": true,
+      "notify": true,
+      "lang": "zh"
+    }
+  },
+  "windows": {
+    "daily_paper_hours": 168,
+    "manual_paper_hours": 240,
+    "daily_trials_hours": 36,
+    "trials_hours": 168,
+    "funding_hours": 168,
+    "news_hours": 36,
+    "other_lookback_days": 7
+  },
+  "policy_feeds": [
+    "https://www.nature.com/subjects/neuroscience.rss",
+    "https://www.nature.com/subjects/psychiatric-disorders.rss",
+    "https://www.nature.com/mp.rss",
+    "https://www.nature.com/nm.rss",
+    "https://www.nature.com/npjmentalhealth.rss",
+    "https://www.nature.com/natmentalhealth.rss",
+    "https://www.science.org/rss/news_current.xml",
+    "https://www.psychiatryonline.org/action/showFeed?type=etoc&feed=rss&jc=ajp",
+    "https://www.thelancet.com/rssfeed/lanpsy_current.xml",
+    "https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/press-releases/rss.xml"
+  ],
+  "journals": [
+    {
+      "name": "Nature",
+      "url": "https://www.nature.com/",
+      "rss": "https://www.nature.com/nature.rss",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Science",
+      "url": "https://www.science.org/",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "PNAS",
+      "url": "https://www.pnas.org/",
+      "rss": "https://www.pnas.org/action/showFeed?type=etoc&feed=rss&jc=pnas",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Nature Communications",
+      "url": "https://www.nature.com/ncomms",
+      "rss": "https://www.nature.com/ncomms.rss",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Science Advances",
+      "url": "https://www.science.org/journal/sciadv",
+      "rss": "https://www.science.org/action/showFeed?type=etoc&feed=rss&jc=sciadv",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "JAMA Psychiatry",
+      "url": "https://jamanetwork.com/journals/jamapsychiatry",
+      "rss": "",
+      "category": "psychiatry",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "The Lancet Psychiatry",
+      "url": "https://www.thelancet.com/journals/lanpsy",
+      "rss": "",
+      "category": "psychiatry",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Molecular Psychiatry",
+      "url": "https://www.nature.com/mp",
+      "rss": "https://www.nature.com/mp.rss",
+      "category": "psychiatry",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Biological Psychiatry",
+      "url": "https://www.biologicalpsychiatryjournal.com/",
+      "rss": "https://rss.sciencedirect.com/publication/science/00063223",
+      "category": "psychiatry",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "World Psychiatry",
+      "url": "https://onlinelibrary.wiley.com/journal/20515545",
+      "rss": "",
+      "category": "psychiatry",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "American Journal of Psychiatry",
+      "url": "https://ajp.psychiatryonline.org/",
+      "rss": "",
+      "category": "psychiatry",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Nature Mental Health",
+      "url": "https://www.nature.com/natmentalhealth",
+      "rss": "https://www.nature.com/natmentalhealth.rss",
+      "category": "psychiatry",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Brain Stimulation",
+      "url": "",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Transcranial Magnetic Stimulation",
+      "url": "",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Journal of Clinical Psychiatry",
+      "url": "",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "NeuroImage",
+      "url": "",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Journal of Affective Disorders",
+      "url": "",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "npj Mental Health Research",
+      "url": "",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Neuron",
+      "url": "",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    },
+    {
+      "name": "Translational Psychiatry",
+      "url": "",
+      "rss": "",
+      "category": "general",
+      "impact_factor": null,
+      "jcr": "",
+      "cas": "",
+      "metric_year": null,
+      "aliases": [],
+      "issns": []
+    }
+  ],
+  "search": {
+    "query": "depression OR PTSD OR \"transcranial magnetic stimulation\" OR neuromodulation OR \"deep brain stimulation\"",
+    "sets": {},
+    "journal_mode": "prefer",
+    "journals": [
+      "Nature",
+      "Science",
+      "PNAS",
+      "Nature Communications",
+      "Science Advances",
+      "JAMA Psychiatry",
+      "The Lancet Psychiatry",
+      "Molecular Psychiatry",
+      "Biological Psychiatry",
+      "World Psychiatry",
+      "American Journal of Psychiatry",
+      "Nature Mental Health"
+    ],
+    "sort": "relevance",
+    "authors": [
+      "Nolan Williams"
+    ],
+    "author_mode": "track"
+  }
+}

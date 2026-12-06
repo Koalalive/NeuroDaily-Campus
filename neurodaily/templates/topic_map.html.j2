@@ -1,0 +1,183 @@
+<section id="topic-map" data-no-i18n>
+  <style>
+    #topic-map{margin-block:1.5rem;padding:clamp(12px,2.5vw,24px);border:1px solid #2d2d2b;border-radius:2px;background:transparent;color:#ece9e2}
+    #topic-map h2,#topic-map h3,#topic-map h4{color:#ece9e2;margin:0 0 .6em}
+    #topic-map p{color:#979791}
+    #topic-map .tm-layout{display:block}
+    #topic-map .tm-canvas{width:100%;aspect-ratio:1.8;border:1px solid #3a3a37;border-radius:1px;background:#0d0f12;cursor:crosshair}
+    #topic-map .tm-side{margin-top:14px;padding:12px;border:1px solid #3a3a37;border-radius:1px;background:#0d0f12;min-height:0}
+    #topic-map .tm-side h3{font-size:1rem;margin-bottom:8px}
+    #topic-map .tm-side p{margin:.35em 0;font-size:.88rem;line-height:1.55}
+    #topic-map .tm-side a{color:#c8a96b}
+    #topic-map .tm-legend{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 12px}
+    #topic-map .tm-chip{font:inherit;font-size:.75rem;color:#979791;background:transparent;border:1px solid #3a3a37;border-radius:1px;padding:3px 8px;cursor:pointer}
+    #topic-map .tm-chip[aria-pressed=true]{color:#c8a96b;background:#15140f;border-color:#c8a96b}
+    #topic-map .tm-dot{display:inline-block;width:.72em;height:.72em;border-radius:50%;margin-inline-end:.5em}
+    #topic-map .tm-note{font-size:.82rem;color:#77756e}
+    #topic-map .tm-method{color:#c8a96b;font-size:.7rem;letter-spacing:.06em}
+    @media(max-width:760px){ #topic-map .tm-layout{display:block}}
+  </style>
+  {% set tm_title = {'zh':'◌ 主题景观','en':'◌ Topic landscape','ru':'◌ Тематический ландшафт'}.get(language, '◌ 主题景观') %}
+  {% set tm_note = {'zh':'X/Y 是主题相似度的二维投影，不是地理坐标。点击圆点查看论文/新闻详情与原文链接。','en':'X/Y is a 2-D projection of topic similarity, not geography. Click a point for details and the source link.','ru':'X/Y — двумерная проекция сходства тем, не география. Нажмите точку, чтобы открыть детали и источник.'}.get(language, 'X/Y 是主题相似度的二维投影，不是地理坐标。点击圆点查看论文/新闻详情与原文链接。') %}
+  <h2 data-tm="title">{{ tm_title }} <span style="font-size:.7em;font-weight:400;color:#9fb3c8">LDA + t-SNE</span></h2>
+  <p class="tm-note" data-tm="note">{{ tm_note }}</p>
+  <div class="tm-legend" aria-label="主题筛选"></div>
+  <div class="tm-layout">
+    <div>
+      <canvas class="tm-canvas" width="1100" height="620" aria-label="LDA t-SNE topic landscape"></canvas>
+    </div>
+    <aside class="tm-side" aria-live="polite">
+      <h3 data-tm="select">{{ {'zh':'选择圆点','en':'Select a point','ru':'Выберите точку'}.get(language, '选择圆点') }}</h3>
+      <p class="tm-note" data-tm="hint">{{ {'zh':'颜色表示 LDA 主导主题；位置越近表示主题分布越相似。','en':'Color is the dominant LDA topic; closer points have more similar topic distributions.','ru':'Цвет — доминирующая тема LDA; близкие точки имеют более похожие распределения.'}.get(language, '颜色表示 LDA 主导主题；位置越近表示主题分布越相似。') }}</p>
+    </aside>
+  </div>
+  <script type="application/json" id="nd-topic-data">{{ topics|tojson }}</script>
+  <script>
+  (() => {
+    const root = document.getElementById('topic-map');
+    const data = JSON.parse(document.getElementById('nd-topic-data').textContent);
+    const tm = {
+      zh: {title:'◌ 主题景观 LDA + t-SNE', note:'X/Y 是主题相似度的二维投影，不是地理坐标。点击圆点查看论文/新闻详情与原文链接。', select:'选择圆点', hint:'颜色表示 LDA 主导主题；位置越近表示主题分布越相似。', all:'全部', items:'个条目', topics:'个主题', original:'阅读原文 ↗', confidence:'主题置信度：', topic:'主题', aiLabel:'AI 标注', fallbackLabel:'关键词回退', kinds:{paper:'论文',trial:'试验',news:'新闻',policy:'政策',funding:'产业',conference:'会议'}},
+      en: {title:'◌ Topic landscape LDA + t-SNE', note:'X/Y is a 2-D projection of topic similarity, not geography. Click a point for details and the source link.', select:'Select a point', hint:'Color is the dominant LDA topic; closer points have more similar topic distributions.', all:'All', items:'items', topics:'topics', original:'Read source ↗', confidence:'Topic confidence: ', topic:'Topic', aiLabel:'AI labeled', fallbackLabel:'Keyword fallback', kinds:{paper:'Paper',trial:'Trial',news:'News',policy:'Policy',funding:'Industry',conference:'Conference'}},
+      ru: {title:'◌ Тематический ландшафт LDA + t-SNE', note:'X/Y — двумерная проекция сходства тем, не география. Нажмите точку, чтобы открыть детали и источник.', select:'Выберите точку', hint:'Цвет — доминирующая тема LDA; близкие точки имеют более похожие распределения.', all:'Все', items:'записей', topics:'тем', original:'Открыть источник ↗', confidence:'Уверенность темы: ', topic:'Тема', aiLabel:'Метка ИИ', fallbackLabel:'Ключевые слова', kinds:{paper:'Статья',trial:'Испытание',news:'Новость',policy:'Политика',funding:'Индустрия',conference:'Конференция'}}
+    }[{{ language|tojson }}] || null;
+    if (tm) {
+      const title = root.querySelector('[data-tm="title"]'); if (title) title.textContent = tm.title;
+      const note = root.querySelector('[data-tm="note"]'); if (note) note.textContent = tm.note;
+      const sideTitle = root.querySelector('.tm-side h3'); if (sideTitle) sideTitle.textContent = tm.select;
+      const hint = root.querySelector('.tm-side .tm-note'); if (hint) hint.textContent = tm.hint;
+    }
+    if (!data || !data.enabled || !Array.isArray(data.points) || !data.points.length) {
+      root.hidden = true;
+      return;
+    }
+    document.querySelectorAll('a[href="#topic-map"]').forEach(link => {link.hidden = false;});
+    const canvas = root.querySelector('.tm-canvas');
+    const side = root.querySelector('.tm-side');
+    const intro = [...side.childNodes];
+    const legend = root.querySelector('.tm-legend');
+    const ctx = canvas.getContext('2d');
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    function fitCanvas() {
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = Math.max(1, Math.round(rect.width * dpr));
+      canvas.height = Math.max(1, Math.round(rect.height * dpr));
+    }
+    fitCanvas();
+    let selectedTopic = 'all';
+    let selectedPoint = null;
+    // High-contrast, mostly colorblind-safe palette on the dark canvas.
+    // The first 24 are curated; later LDA topics get deterministic hues so a
+    // 25–30 topic run does not silently reuse the same color.
+    const topicColors = [
+      '#56B4E9', '#E69F00', '#009E73', '#F0E442', '#0072B2', '#D55E00',
+      '#CC79A7', '#8CD17D', '#B6992D', '#499894', '#F1CE63', '#D4A6C8',
+      '#86BCB6', '#E15759', '#76B7B2', '#FF9DA7', '#9C755F', '#B07AA1',
+      '#59A14F', '#EDC948', '#F28E2B', '#4E79A7', '#A0CBE8', '#FFBE7D'
+    ];
+    const color = id => {
+      const number = Number(id);
+      if (Number.isInteger(number) && number >= 0 && number < topicColors.length) return topicColors[number];
+      return 'hsl(' + Math.round((Math.max(0, number || 0) * 137.508) % 360) + ' 78% ' + (number % 2 ? 68 : 56) + '%)';
+    };
+    const dot = id => {
+      const element = document.createElement('span');
+      element.className = 'tm-dot';
+      element.style.backgroundColor = color(id);
+      element.setAttribute('aria-hidden', 'true');
+      return element;
+    };
+    const esc = value => String(value == null ? '' : value);
+    const lang = {{ language|tojson }};
+    const kindLabel = kind => (tm?.kinds?.[kind] || ({paper:'论文',trial:'试验',news:'新闻',policy:'政策',funding:'产业',conference:'会议'}[kind] || kind));
+    const topics = (data.topics || []).slice().sort((a,b) => b.size - a.size);
+    const shown = () => data.points.filter(p => selectedTopic === 'all' || p.topic === selectedTopic);
+    const scale = () => {
+      const pts = data.points;
+      const maxX = Math.max(1e-6, ...pts.map(p => Math.abs(p.x)));
+      const maxY = Math.max(1e-6, ...pts.map(p => Math.abs(p.y)));
+      return {sx: (canvas.width * .44) / maxX, sy: (canvas.height * .44) / maxY};
+    };
+    const position = (p, sc) => ({
+      x: canvas.width / 2 + p.x * sc.sx,
+      y: canvas.height / 2 - p.y * sc.sy,
+    });
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#0d0f12'; ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.strokeStyle = '#2b2c2b'; ctx.lineWidth = 1;
+      for (let i=1;i<5;i++) {
+        ctx.beginPath(); ctx.moveTo(0,canvas.height*i/5); ctx.lineTo(canvas.width,canvas.height*i/5); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(canvas.width*i/5,0); ctx.lineTo(canvas.width*i/5,canvas.height); ctx.stroke();
+      }
+      const sc = scale();
+      const visible = shown();
+      for (const p of visible) {
+        const q = position(p, sc);
+        ctx.beginPath(); ctx.arc(q.x, q.y, p === selectedPoint ? 8 : 5, 0, Math.PI*2);
+        ctx.fillStyle = color(p.topic); ctx.fill();
+        ctx.lineWidth = p === selectedPoint ? 3 : 1.2; ctx.strokeStyle = p === selectedPoint ? '#fff' : '#0b172a'; ctx.stroke();
+      }
+      ctx.fillStyle = '#77756e'; ctx.font = '18px "Source Serif 4", "Iowan Old Style", "Noto Serif CJK SC", "Songti SC", Georgia, serif';
+      ctx.fillText(visible.length + ' ' + (tm?.items || '个条目') + ' · ' + topics.length + ' ' + (tm?.topics || '个主题'), 18 * dpr, 28 * dpr);
+    }
+    const topicById = new Map(topics.map(topic => [topic.id, topic]));
+    const labelFor = topic => topic?.labels?.[lang] || topic?.label || ((tm?.topic || '主题') + ' ' + topic?.id);
+    function topicHeading(topic) {
+      const h = document.createElement('h3');
+      h.textContent = labelFor(topic);
+      h.prepend(dot(topic.id));
+      side.append(h);
+      const meaning = topic.descriptions?.[lang];
+      if (meaning) {
+        const note = document.createElement('p');
+        note.className = 'tm-meaning';
+        note.textContent = meaning;
+        side.append(note);
+      }
+      const method = document.createElement('p');
+      method.className = 'tm-note tm-method';
+      method.textContent = topic.label_method === 'ai' ? (tm?.aiLabel || 'AI 标注') : (tm?.fallbackLabel || '关键词回退');
+      side.append(method);
+    }
+    function detail(p) {
+      side.replaceChildren();
+      topicHeading(topicById.get(p.topic) || {...p, id:p.topic});
+      const title = document.createElement('p'); title.textContent = p.title || ''; title.style.fontWeight = '700'; side.append(title);
+      const meta = document.createElement('p'); meta.textContent = [kindLabel(p.kind), p.venue, p.date].filter(Boolean).join(' · '); side.append(meta);
+      if (p.summary) { const summary = document.createElement('p'); summary.textContent = p.summary; side.append(summary); }
+      let url;
+      try { url = new URL(p.url); } catch (_) {}
+      if (url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
+        const a = document.createElement('a'); a.href = url.href; a.target = '_blank'; a.rel = 'noopener noreferrer'; a.textContent = tm?.original || '阅读原文 ↗'; side.append(a);
+      }
+      const hint = document.createElement('p'); hint.className = 'tm-note'; hint.textContent = (tm?.confidence || '主题置信度：') + (p.confidence != null ? Math.round(p.confidence*100) + '%' : '—'); side.append(hint);
+    }
+    function pick(event) {
+      const rect = canvas.getBoundingClientRect();
+      const mx = (event.clientX - rect.left) * canvas.width / rect.width;
+      const my = (event.clientY - rect.top) * canvas.height / rect.height;
+      const sc = scale();
+      let best = null, bestD = 18 * 18;
+      for (const p of shown()) {
+        const q = position(p, sc); const d = (q.x-mx)**2 + (q.y-my)**2;
+        if (d < bestD) { bestD = d; best = p; }
+      }
+      if (best) { selectedPoint = best; detail(best); draw(); }
+    }
+    function chip(label, id) {
+      const b = document.createElement('button'); b.type='button'; b.className='tm-chip'; b.textContent=label;
+      if (id !== 'all') b.prepend(dot(id));
+      b.setAttribute('aria-pressed', String(selectedTopic === id));
+      b.onclick = () => { selectedTopic = id; selectedPoint = null; side.replaceChildren(); if (id === 'all') side.append(...intro); else topicHeading(topicById.get(id)); legend.querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed','false')); b.setAttribute('aria-pressed','true'); draw(); };
+      return b;
+    }
+    legend.append(chip(tm?.all || '全部', 'all'));
+    for (const t of topics.filter(topic => topic.size)) legend.append(chip(labelFor(t) + ' · ' + t.size, t.id));
+    canvas.addEventListener('click', pick);
+    draw();
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => { fitCanvas(); draw(); }).observe(canvas);
+    else window.addEventListener('resize', () => { fitCanvas(); draw(); });
+  })();
+  </script>
+</section>

@@ -1,0 +1,67 @@
+{
+  "scope": "isolated loopback fixture",
+  "model_calls": 0,
+  "scenarios": [
+    {
+      "scenario": "owner_browsing",
+      "users": 800,
+      "requests": 26400,
+      "statuses": {
+        "200": 26400
+      },
+      "p50_ms": 3.2,
+      "p95_ms": 17.8,
+      "p99_ms": 54.6,
+      "seconds": 60.0,
+      "rps": 440.0
+    },
+    {
+      "scenario": "guest_browsing",
+      "users": 100,
+      "requests": 3000,
+      "statuses": {
+        "200": 3000
+      },
+      "p50_ms": 3.9,
+      "p95_ms": 19.3,
+      "p99_ms": 53.3,
+      "seconds": 59.96,
+      "rps": 50.0
+    },
+    {
+      "scenario": "guest_report_burst",
+      "users": 20,
+      "report_bytes": 5242896,
+      "requests": 20,
+      "statuses": {
+        "200": 20
+      },
+      "p50_ms": 346.7,
+      "p95_ms": 366.7,
+      "p99_ms": 369.1
+    },
+    {
+      "scenario": "search_admission",
+      "users": 110,
+      "requests": 110,
+      "statuses": {
+        "202": 102,
+        "429": 8
+      },
+      "p50_ms": 151.8,
+      "p95_ms": 271.6,
+      "p99_ms": 292.8
+    },
+    {
+      "scenario": "login_burst",
+      "users": 100,
+      "requests": 100,
+      "statuses": {
+        "303": 100
+      },
+      "p50_ms": 8380.3,
+      "p95_ms": 15694.2,
+      "p99_ms": 16254.3
+    }
+  ]
+}

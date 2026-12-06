@@ -1,0 +1,162 @@
+:root {
+  color-scheme: dark;
+  --field-border: #69655b;
+  --accent-hover: #ddc183;
+  font: 16px/1.7 var(--serif);
+  color: var(--text);
+  background: var(--bg);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  min-height: 100vh;
+  margin: 0;
+  background: radial-gradient(70% 80% at 15% 0%, #17171a 0%, transparent 70%), var(--bg);
+}
+h1, h2, p { margin-top: 0; }
+h1, h2 { line-height: 1.25; }
+a { color: var(--accent); text-underline-offset: .17em; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+.masthead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  max-width: 1020px;
+  padding: 1.2rem 1.25rem;
+  margin: auto;
+  border-bottom: 1px solid var(--border);
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: .7rem;
+  color: var(--text);
+  line-height: 1.25;
+  text-decoration: none;
+}
+
+.brand img { border-radius: 3px; }
+.brand strong, .brand small { display: block; }
+.brand strong { font-size: 1.1rem; letter-spacing: .07em; }
+.brand small { margin-top: .2rem; color: var(--accent); font-size: .8rem; }
+
+label { font-weight: 600; }
+small { color: var(--muted); font-weight: 400; }
+input, select, textarea {
+  min-width: 0;
+  padding: .62rem .75rem;
+  border: 1px solid var(--field-border);
+  border-radius: 3px;
+  color: inherit;
+  background: var(--panel2);
+  font: inherit;
+}
+
+button, .button {
+  display: inline-block;
+  min-height: 44px;
+  padding: .55rem 1rem;
+  border: 0;
+  border-radius: 3px;
+  color: #15120b;
+  background: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled), .button:hover { background: var(--accent-hover); }
+button:disabled { opacity: .6; cursor: default; }
+button.secondary {
+  border: 1px solid #5c5a52;
+  color: #c8c2b4;
+  background: transparent;
+}
+button.secondary:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); background: var(--panel); }
+
+.auth-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, .88fr);
+  max-width: 1020px;
+  margin: clamp(1.1rem, 7vh, 4.75rem) auto 2rem;
+  padding: 0 1.25rem;
+}
+
+.auth-intro, .auth-panel { padding: clamp(1.5rem, 4vw, 3rem); }
+
+.auth-intro {
+  display: grid;
+  align-content: center;
+  justify-items: start;
+  min-height: 26rem;
+  padding-left: 0;
+}
+
+.auth-intro img {
+  width: 88px;
+  height: 88px;
+  margin-bottom: 1.3rem;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+}
+
+.auth-intro h2 {
+  margin: 0 0 .85rem;
+  font-size: clamp(2rem, 4.5vw, 3.4rem);
+  font-weight: 600;
+  line-height: 1.12;
+  letter-spacing: -.025em;
+}
+
+.auth-intro p {
+  max-width: 23em;
+  margin: 0;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+.auth-panel {
+  display: grid;
+  align-content: center;
+  border: 1px solid var(--border);
+  border-top-color: var(--accent);
+  border-radius: 3px;
+  background: var(--panel);
+}
+
+.auth-panel h1 { margin-bottom: 1.65rem; font-size: clamp(1.55rem, 2.5vw, 2.15rem); font-weight: 600; }
+.auth-panel form { display: grid; gap: .38rem; }
+.auth-panel input { min-height: 44px; }
+input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+.auth-panel label:not(:first-child) { margin-top: .65rem; }
+.auth-panel small { font-size: .82rem; }
+.auth-panel button { margin-top: 1rem; }
+.auth-switch { margin-top: 1.35rem; padding-top: 1rem; border-top: 1px solid var(--border); color: var(--muted); }
+.auth-switch a { font-weight: 600; }
+
+.auth-error {
+  margin-bottom: 1rem;
+  padding: .65rem .8rem;
+  border: 1px solid #784c4d;
+  border-radius: 3px;
+  color: #f6bbb8;
+  background: #24191b;
+}
+
+@media (max-width: 680px) {
+  .masthead { padding: .95rem 1rem; }
+  .auth-layout { grid-template-columns: 1fr; margin-top: .5rem; padding: 0 1rem; }
+  .auth-intro { min-height: auto; padding: 1.1rem 0 1.45rem; }
+  .auth-intro img { display: none; }
+  .auth-intro h2 { margin-bottom: .45rem; font-size: 1.35rem; }
+  .auth-intro br { display: none; }
+  .auth-intro p { font-size: .9rem; }
+  .auth-panel h1 { margin-bottom: 1.15rem; }
+}
+.shared-reports { list-style: none; margin: 1rem 0; padding: 0; }
+.shared-reports li { padding: .65rem 0; border-bottom: 1px solid var(--line); }
