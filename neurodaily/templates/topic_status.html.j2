@@ -5,5 +5,8 @@
 }.get(language) %}
 <section id="topic-map" data-topic-status="{{ status }}" data-no-i18n>
   <h2 class="sec-title">{{ copy.title }}</h2>
-  <p class="sub">{{ copy[status] }}</p>
+  <p class="sub{% if status == 'pending' %} topic-pending{% endif %}">{{ copy[status] }}</p>
+  {% if status == 'pending' %}
+  <p class="sub campus-stage-message partial">{{ copy.failed }}</p>
+  {% endif %}
 </section>

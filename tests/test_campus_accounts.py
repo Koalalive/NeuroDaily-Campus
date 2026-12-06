@@ -12,7 +12,7 @@ import httpx
 
 from neurodaily.campus import SESSION_COOKIE, TUNNEL_SESSION_COOKIE, create_campus_app
 from neurodaily.campus_sandbox import publish_report
-from neurodaily.campus_schedule import CAMPUS_TZ, DailyRun, DailySettings, next_run
+from neurodaily.campus_schedule import CAMPUS_TZ, DailyRun, DailySettings, next_run, next_slot
 
 
 ORIGIN = "http://127.0.0.1:18041"
@@ -237,6 +237,7 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(ran.wait(), timeout=4)
                 result = (await alice.get("/api/reports")).json()
                 self.assertEqual(result["status"], "completed")
+                self.assertEqual(result["schedule"]["last_run"]["status"], "completed")
                 self.assertEqual(len(result["reports"]), 1)
                 self.assertEqual((await bob.get("/api/reports")).json()["reports"], [])
                 self.assertEqual((await bob.get("/reports/" + result["reports"][0])).status_code, 404)
@@ -261,6 +262,78 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next_run(settings, exhausted, current), tomorrow)
         near_midnight = failed.model_copy(update={"finished_at": current + timedelta(minutes=7)})
         self.assertEqual(next_run(settings, near_midnight, current), tomorrow)
+
+    def test_daily_schedule_catches_up_previous_pending_slot_until_six(self):
+        now = datetime(2026, 12, 7, 2, 0, tzinfo=CAMPUS_TZ)
+        yesterday = (now - timedelta(days=1)).date()
+        previous = DailyRun(day=yesterday, filename="report.html")
+        due, day = next_slot(DailySettings(), previous, now)
+        self.assertEqual(day, yesterday)
+        self.assertLess(due, now)
+        self.assertEqual(next_slot(DailySettings(), previous, now.replace(hour=6)),
+                         (now.replace(hour=8), now.date()))
+
+    async def test_manual_admission_survives_restart_with_same_task_and_window(self):
+        started = asyncio.Event()
+        rerun = asyncio.Event()
+        received = []
+
+        async def generate(workspace, _settings, _preset, filename, **kwargs):
+            received.append((filename, kwargs["hours"]))
+            if len(received) == 1:
+                started.set()
+                await asyncio.Future()
+            output = workspace / "output"
+            (output / filename).write_text('<html data-campus-state="final"></html>')
+            rerun.set()
+
+        with patch("neurodaily.campus._generate_report", side_effect=generate):
+            async with self.app.router.lifespan_context(self.app):
+                client = self.client()
+                await self.sign_in(client, "alice")
+                await client.put("/api/settings", json={"scheduled": {"enabled": False}})
+                admitted = await client.post("/api/run?hours=42")
+                self.assertEqual(admitted.status_code, 202)
+                await asyncio.wait_for(started.wait(), timeout=3)
+            restarted = create_campus_app(self.root, ORIGIN, local_auth=True)
+            async with restarted.router.lifespan_context(restarted):
+                await asyncio.wait_for(rerun.wait(), timeout=3)
+                client = self.client(app=restarted)
+                await self.sign_in(client, "alice", "/auth/login")
+                status = (await client.get("/api/reports")).json()
+                self.assertEqual(status["status"], "completed")
+                self.assertEqual(status["schedule"]["state"], "disabled")
+        self.assertEqual(received, [(admitted.json()["task_id"], 42)] * 2)
+
+    async def test_timeout_ends_interim_report_and_share_keeps_completed_report(self):
+        async def generate(workspace, _settings, _preset, filename, **_options):
+            path = workspace / "output" / filename
+            path.write_text('<html data-campus-state="base"><p>Base records</p></html>')
+            raise TimeoutError
+
+        client = self.client()
+        await self.sign_in(client, "alice")
+        await client.put("/api/settings", json={"scheduled": {"enabled": False}})
+        workspace, = self.root.glob("local-*")
+        complete = "neurodaily_campus_20260101T010000Z-0123456789abcdef.html"
+        (workspace / "output" / complete).write_text('<html data-campus-state="final"></html>')
+        with patch("neurodaily.campus._generate_report", side_effect=generate):
+            admitted = await client.post("/api/run")
+            for _ in range(40):
+                result = (await client.get("/api/reports")).json()
+                if result["status"] == "partial":
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual(result["search"]["reason"], "timeout")
+        self.assertTrue(result["search"]["report_ready"])
+        content = (await client.get("/reports/" + admitted.json()["task_id"])).text
+        self.assertIn('data-campus-state="ended"', content)
+        self.assertIn("Base records", content)
+        code = (await client.post("/api/report-sharing")).json()["code"]
+        guest = self.client()
+        opened = await guest.post("/share/open", data={"code": code, "latest": "1"})
+        self.assertEqual(opened.headers["location"], "/share/reports/" + complete)
+        self.assertEqual((await guest.get("/share/reports/" + admitted.json()["task_id"])).status_code, 404)
 
     async def test_interrupted_scheduled_search_resumes_with_the_same_report_name(self):
         current = datetime(2026, 12, 6, 8, 5, tzinfo=CAMPUS_TZ)

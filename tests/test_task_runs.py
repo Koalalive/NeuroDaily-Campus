@@ -205,7 +205,7 @@ class SearchTaskTests(unittest.TestCase):
         path = self.folder / "campus-cli.html"
         summary = "Campus model summary fixture"
 
-        def enrich(result, _timings):
+        def enrich(result, _timings, _live=None):
             self.assertTrue(path.is_file())
             self.assertNotIn(summary, path.read_text(encoding="utf-8"))
             deliver.assert_not_called()

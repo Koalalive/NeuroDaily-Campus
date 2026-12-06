@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily encrypted NeuroDaily Campus backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 Asia/Shanghai
+Persistent=true
+
+[Install]
+WantedBy=timers.target

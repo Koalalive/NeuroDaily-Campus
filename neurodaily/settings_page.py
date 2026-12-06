@@ -11,6 +11,7 @@ def render_settings(*, campus: bool = False) -> str:
     if not campus:
         return SETTINGS_HTML.replace('data-campus-only', 'hidden')
     return (SETTINGS_HTML.replace('<body>', '<body data-campus="true">', 1)
+            .replace('</head>', '<script src="/campus-assets/task-status.js?v=1"></script></head>', 1)
             .replace('data-desktop-only', 'hidden').replace('data-campus-only', ''))
 
 
@@ -1370,13 +1371,7 @@ async function loadLaunchdStatus(){
     if(CAMPUS){
       desktopScheduler=true;
       el('schedule_hint').textContent='按北京时间执行。保存后生效，关闭浏览器后仍由服务器运行。';
-      var status=s.loaded?'每天 '+s.schedule+'（北京时间）':
-        s.state==='unsaved'?'定时检索将在首次保存后生效':'定时检索未启用';
-      if(s.paused) status+=' · 已暂停';
-      else if(s.loaded&&s.state==='running') status+=' · 运行中';
-      else if(s.loaded&&s.state==='waiting') status+=' · 等待调度';
-      else if(s.next_run) status+=' · 下次 '+new Date(s.next_run).toLocaleString(document.documentElement.lang,{timeZone:'Asia/Shanghai'});
-      el('ldstat').textContent=status;
+      el('ldstat').textContent=window.ndCampusScheduleText(s);
       el('ldstat').className='pill'+(s.loaded?' on':'');
       var campusToggle=el('service-toggle');
       campusToggle.hidden=!s.loaded;

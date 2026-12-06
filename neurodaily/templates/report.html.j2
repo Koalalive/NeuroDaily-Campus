@@ -108,7 +108,7 @@
 </section>
 {%- endmacro %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en"{% if result.campus_publish_state %} data-campus-state="{{ result.campus_publish_state }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="nd-report-date" content="{{ result.generated_at[:10] }}">
@@ -118,6 +118,11 @@
 <meta name="nd-base" content="">
 <title>NeuroDaily — {{ result.config_profile }} | {{ today }}</title>
 <style>
+  .campus-stage-message{display:none}
+  [data-campus-state=base] .campus-stage-message.base,
+  [data-campus-state=ended] .campus-stage-message.partial,
+  [data-campus-state=partial] .campus-stage-message.partial{display:inline}
+  [data-campus-state=ended] [data-topic-status=pending] .topic-pending{display:none}
   :root {
     --bg: #000000; --panel: #0d0d0d; --panel2: #141414;
     --accent: #38bdf8; --accent2: #818cf8; --text: #e8e8e8;
@@ -539,6 +544,10 @@ body.editorial .prompt {
     <div class="toolbar">
       {% if campus_report %}
       <a class="btn ghost" href="/">{{ {'en': 'Personal dashboard', 'ru': 'Личный кабинет'}.get(language, '个人控制台') }}</a>
+      {% if result.campus_publish_state %}
+      <span class="task-context campus-stage-message base" data-no-i18n>{{ {'en': 'Base report · enrichment in progress', 'ru': 'Базовый отчёт · обработка продолжается'}.get(language, '基础日报 · 正在补充摘要、地图和主题') }}</span>
+      <span class="task-context campus-stage-message partial" data-no-i18n>{{ {'en': 'Partial report · some enrichment is unavailable', 'ru': 'Частичный отчёт · часть данных недоступна'}.get(language, '部分完成 · 部分增强结果未生成') }}</span>
+      {% endif %}
       {% if campus_report == 'demo' %}
       <span class="task-context">{{ {'en': 'Sample report', 'ru': 'Пример отчёта'}.get(language, '样例日报') }}</span>
       {% endif %}

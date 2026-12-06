@@ -44,6 +44,8 @@ sudoedit /var/lib/neurodaily-campus/secrets/sjtu-api.key
 sudo install -m 0640 deploy/campus/campus.env.example /etc/neurodaily-campus/campus.env
 sudoedit /etc/neurodaily-campus/campus.env
 sudo install -m 0644 deploy/campus/neurodaily-campus.service /etc/systemd/system/
+sudo install -m 0644 deploy/campus/neurodaily-limits.conf /etc/nginx/conf.d/
+sudo install -m 0644 deploy/campus/neurodaily-limit-server.inc /etc/nginx/snippets/
 sudo install -m 0644 deploy/campus/neurodaily.nginx.conf.example /etc/nginx/sites-available/neurodaily
 sudoedit /etc/nginx/sites-available/neurodaily
 sudo ln -s /etc/nginx/sites-available/neurodaily /etc/nginx/sites-enabled/neurodaily
@@ -54,6 +56,8 @@ sudo systemctl reload nginx
 ```
 
 环境文件中的 `NEURODAILY_CAMPUS_ORIGIN` 与浏览器的完整 HTTPS 源一致，且没有尾部斜线。Nginx 将流量代理至 `127.0.0.1:8041`；云防火墙按计划的可访问网络开放 443，应用端口保持在回环地址。使用本地账号时部署即支持注册。需要切换 jAccount 时，先在学校平台获得应用凭据并登记 `/auth/callback`，再设置认证模式和客户端环境变量。
+
+Nginx 对登录、注册和共享链接兑换的 POST 请求分别应用来源地址和站点总量限制。共享出口较多的校园可以在 server 片段中临时启用 `limit_req_dry_run on;`，观察日志后再执行限流。保持应用端口仅监听回环，防火墙允许校园 HTTPS 和经核验的 SSH 管理路径。
 
 ## 4. 部署验收与更新
 
@@ -66,7 +70,9 @@ ss -ltn
 
 在设备上打开 HTTPS 页面后创建测试账号。首次进入设置时，默认选中北京时间 08:00 定时检索。保存后才开始调度。检查手动检索、运行历史、主题景观和检索配置优化工作台。启用 AI 地理定位后，新日报使用检索记录及公开元数据补全地点。
 
-到「设置 → 日报共享」生成邀请码，再点「复制链接」。分享文案包含同一账号最新日报的直达链接、项目仓库和主页。校园网内的访客打开链接即可阅读，也可在首页手动输入邀请码查看报告列表。访客不能读取检索配置或发起检索。生成新邀请码会废弃旧码，撤销会一并结束对应的访客访问。
+设置页和运行页显示排程状态、下次执行和上次结果。已接收的检索任务写入 SQLite，重启后沿用原任务编号和配置。已排入或已尝试的前一天定时任务可在北京时间 06:00 前补跑，且在当天计划到期前处理。若增强阶段超时，已发布的基础日报会显示部分完成。
+
+到「设置 → 日报共享」生成邀请码，再点「复制链接」。分享文案包含同一账号最新已完成日报的直达链接、项目仓库和主页。校园网内的访客打开链接即可阅读，也可在首页手动输入邀请码查看已完成的报告列表。访客不能读取检索配置或发起检索。生成新邀请码会废弃旧码，撤销会一并结束对应的访客访问。
 
 早期版本生成的日报如缺少主题景观，可用已保存的研究地图记录补建。此操作在原日报中加入主题景观，无需重新检索或调用 AI 模型。
 
@@ -77,5 +83,32 @@ sudo -u neurodaily-campus env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 ```
 
 更新前备份 `/var/lib/neurodaily-campus`，保留旧的代码与虚拟环境。将新版本安装在独立版本目录，完成验收后将服务指向新环境再重启。服务启动失败时切回旧版本。可使用隔离压测脚本评估新主机，见[压力测试](CAMPUS_LOAD_TEST.md)。
+
+## 5. 加密备份与恢复
+
+在管理设备上使用 OpenSSL 3 生成专用备份证书和私钥。只将证书发到云主机，私钥存放在独立的受保护位置。
+
+```bash
+umask 077
+openssl req -x509 -newkey rsa:3072 -nodes -days 1825 -subj '/CN=NeuroDaily Campus Backup/' \
+  -keyout backup-identity.pem -out backup-recipient.pem
+```
+
+将证书安装为 `/etc/neurodaily-campus/backup-recipient.pem`。创建 `/var/backups/neurodaily-campus`，限制为 root 和专用拉取组可访问。在 `/etc/neurodaily-campus/backup.env` 中设置 `NEURODAILY_BACKUP_PYTHON`，值为校园版虚拟环境的 Python 绝对路径。安装并启用 `deploy/campus/neurodaily-campus-backup.service` 和 `deploy/campus/neurodaily-campus-backup.timer`。可单独启动一次备份服务验证安装。服务器每天北京时间 02:30 留一份加密备份，保留最近 14 份。
+
+备份包含账号、邀请码、配置、队列、历史和日报。SQLite 使用在线备份。校方模型密钥与 TLS 私钥需要由各自管理方单独保管。独立管理设备可定时执行以下命令拉取加密副本，验证传输哈希并保留最近 30 份。
+
+```bash
+bash deploy/campus/pull-backups.sh campus-admin@example.test /path/to/private/archive
+```
+
+定期使用真实备份文件在新的私有目录中演练。恢复操作先验证加密包，再对每个 SQLite 数据库做完整性检查。
+
+```bash
+python -m neurodaily.campus_backup restore --archive /path/to/campus-backup.cms \
+  --target /path/to/new-directory --recipient backup-recipient.pem --identity backup-identity.pem
+```
+
+将恢复目录交给隔离实例，验证旧账号、设置、任务和日报可用。生产恢复应先停止服务并保留原数据，使用已验收的恢复目录，重新挂载服务器模型凭据与 TLS 文件，再启动服务。
 
 运行资料、生产账号数据库、用户报告、私钥和邀请码留在部署主机中。对外发布使用源码、通用示例配置及统计结果。

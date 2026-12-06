@@ -51,6 +51,7 @@ class DigestResult:
     search_window: dict = field(default_factory=dict)
     topics: dict | None = None
     topic_status: str = ""
+    campus_publish_state: str = ""
     delta: dict | None = None
     profile_revision: str | None = None
 
@@ -565,6 +566,8 @@ def save_report(result: DigestResult, output_path: str, *, interim: bool = False
     # A deduplicated (skipped) run has no content; don't overwrite an existing report.
     if result.skipped:
         return output_path
+    if getattr(result.config, "output", {}).get("campus_report") == "live" and interim:
+        result.campus_publish_state = "base"
     if result.history_id and result.config is not None and (run := hist.get_run(result.history_id)):
         mode = (run.get("snapshot") or {}).get("mode")
         if mode in {"manual", "daily"}:

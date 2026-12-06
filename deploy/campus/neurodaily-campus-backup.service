@@ -1,0 +1,15 @@
+[Unit]
+Description=Encrypted NeuroDaily Campus backup
+ConditionPathExists=/etc/neurodaily-campus/backup-recipient.pem
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+EnvironmentFile=/etc/neurodaily-campus/backup.env
+ExecStart=/bin/sh -c 'exec "$NEURODAILY_BACKUP_PYTHON" -m neurodaily.campus_backup create --data-dir /var/lib/neurodaily-campus/data --output /var/backups/neurodaily-campus --recipient /etc/neurodaily-campus/backup-recipient.pem --keep 14'
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+ReadWritePaths=/var/backups/neurodaily-campus /var/lib/neurodaily-campus/data

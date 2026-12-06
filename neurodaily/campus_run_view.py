@@ -3,12 +3,43 @@
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 
 
 PROGRESS_LIMIT = 64 * 1024
 EVIDENCE_LIMIT = 24 * 1024 * 1024
 _SOURCE_STATES = {"pending", "running", "ok", "empty", "partial", "failed", "timeout", "limited"}
+_REPORT_STATE = re.compile(rb'(<html\b[^>]*\bdata-campus-state=")(base|final|partial|ended)(")', re.I)
+_STAGES = {"search", "first_report", "ai", "geolocation", "topics", "report", "index"}
+
+
+def report_state(report: Path) -> str | None:
+    if report.is_symlink():
+        return None
+    try:
+        with report.open("rb") as stream:
+            match = _REPORT_STATE.search(stream.read(2048))
+        return match[2].decode() if match else "legacy"
+    except OSError:
+        return None
+
+
+def close_base_report(report: Path) -> None:
+    if report_state(report) != "base":
+        return
+    temporary = None
+    try:
+        with report.open("rb") as source, NamedTemporaryFile(dir=report.parent, delete=False) as stream:
+            from shutil import copyfileobj
+
+            temporary = Path(stream.name)
+            stream.write(_REPORT_STATE.sub(rb'\g<1>ended\g<3>', source.read(2048), count=1))
+            copyfileobj(source, stream)
+        temporary.replace(report)
+    finally:
+        if temporary:
+            temporary.unlink(missing_ok=True)
 
 
 def progress_path(report: Path) -> Path:
@@ -20,9 +51,9 @@ def evidence_path(report: Path) -> Path:
 
 
 def save_evidence(report: Path, row: dict) -> None:
-    _write_document(evidence_path(report), {key: row[key] for key in (
+    _write_document(evidence_path(report), {**{key: row[key] for key in (
         "fingerprint", "profile", "started_at", "finished_at", "item_count", "source_counts", "snapshot",
-    )})
+    )}, "stage_seconds": row.get("stage_seconds") or {}})
 
 
 def ingest_evidence(report: Path, profile: str, mode: str) -> None:
@@ -66,6 +97,14 @@ def read_progress(report: Path) -> dict:
         cleaned = {}
         if data.get("phase") in ("search", "ai", "report"):
             cleaned["phase"] = data["phase"]
+        stages = data.get("stages")
+        if isinstance(stages, dict):
+            cleaned["stages"] = {
+                name: {**{"status": row["status"]},
+                       **({"seconds": row["seconds"]} if type(row.get("seconds")) in (float, int) else {})}
+                for name, row in stages.items() if name in _STAGES and isinstance(row, dict)
+                and row.get("status") in ("running", "completed", "failed", "partial", "skipped")
+            }
         if type(data.get("item_count")) is int:
             cleaned["item_count"] = data["item_count"]
         sources = data.get("sources")
@@ -85,7 +124,7 @@ def read_progress(report: Path) -> dict:
 class RunProgress:
     def __init__(self, report: str | None):
         self.path = progress_path(Path(report)) if report else None
-        self.data = {"phase": "search", "sources": {}}
+        self.data = {"phase": "search", "sources": {}, "stages": {}}
 
     def update(self, **values):
         if self.path is None:
@@ -98,4 +137,8 @@ class RunProgress:
 
     def sources(self, rows):
         self.data["sources"].update(rows)
+        self.update()
+
+    def stage(self, name, status, seconds=None):
+        self.data["stages"][name] = {"status": status, "seconds": seconds}
         self.update()

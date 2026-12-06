@@ -2,7 +2,8 @@
 
 def render_run_page(*, campus: bool = False) -> str:
     if campus:
-        return RUN_HTML.replace('<body>', '<body data-campus="true">', 1)
+        return (RUN_HTML.replace('<body>', '<body data-campus="true">', 1)
+                .replace('</head>', '<script src="/campus-assets/task-status.js?v=1"></script></head>', 1))
     return RUN_HTML
 
 
@@ -72,6 +73,7 @@ button:hover{border-color:var(--accent);color:var(--accent)}
 </style></head><body>
 <header class="run-head"><div class="run-kicker">NEURODAILY / RUN</div><h1>本次检索范围</h1><p class="sub">日报生成后会自动打开；AI 摘要、地图和主题标注会继续在后台完成。</p></header>
 <main class="run-wrap">
+  <p id="schedule-summary" class="sub" hidden></p>
   <section id="setup">
     <label for="hours">临时覆盖时间范围（小时，可选）</label>
     <input id="hours" type="number" min="1" max="8760" value="240" placeholder="默认 240；留空使用已保存设置">
@@ -97,14 +99,41 @@ button:hover{border-color:var(--accent);color:var(--accent)}
   var campus=document.body.dataset.campus==='true';
   var configured=!campus;
   var submitting=false,sharedBusy=false,checking=false,runId=null,elapsedTimer=null,reportOpened=false;
-  var order=campus?['search','ai','report']:['search','metrics','ai','geolocation','topics','report','index','delivery'];
-  var stageLabels={search:'来源抓取',metrics:'期刊指标',ai:'AI 摘要',geolocation:'研究地图',topics:'主题景观',report:'保存日报',index:'历史索引',delivery:'投递'};
+  var order=campus?['search','first_report','ai','geolocation','topics','report','index']:['search','metrics','ai','geolocation','topics','report','index','delivery'];
+  var stageLabels={search:'来源抓取',first_report:'基础日报',metrics:'期刊指标',ai:'AI 摘要',geolocation:'研究地图',topics:'主题景观',report:'保存日报',index:'历史索引',delivery:'投递'};
   var phaseLabels={search:'正在抓取来源…',metrics:'正在更新期刊指标…',ai:'正在生成 AI 摘要…',geolocation:'正在定位地图条目…',topics:'正在生成主题景观…',report:'正在保存日报…',index:'正在更新历史索引…',delivery:'日报已生成，正在投递…'};
   function set(text,ok){msg.textContent=text;msg.className=ok===true?'ok':(ok===false?'bad':'');}
   function updateButton(){go.disabled=submitting||sharedBusy||!configured;go.textContent=t((submitting||sharedBusy)?'正在检索…':'▸ 开始检索');}
   function fmtElapsed(run){if(!run||!run.started_at)return '00:00';var start=new Date(run.started_at);var end=run.finished_at?new Date(run.finished_at):new Date();var seconds=Math.max(0,Math.floor((end-start)/1000));return String(Math.floor(seconds/60)).padStart(2,'0')+':'+String(seconds%60).padStart(2,'0');}
-  function stateOf(name,run){var row=(run.stages||{})[name];if(row&&row.status){return ({completed:'done',cancelled:'failed',skipped:'done'})[row.status]||row.status;}var index=order.indexOf(name),current=order.indexOf(run.phase);if(current>=0&&index<current)return 'done';if(name===run.phase)return 'running';return 'pending';}
-  function renderStages(run){var el=document.getElementById('stages');el.replaceChildren();order.forEach(function(name){var state=stateOf(name,run);var li=document.createElement('li');li.className='stage '+state;var b=document.createElement('b');b.textContent=stageLabels[name];var s=document.createElement('span');s.textContent=state==='done'?'已完成':state==='running'?'进行中':state==='failed'?'失败':state==='partial'?'部分完成':'等待';li.append(b,s);el.append(li);});}
+  function stateOf(name,run){
+    var row=(run.stages||{})[name];
+    var finished=['failed','partial','interrupted'].includes(run.status);
+    if(row&&row.status){
+      if(row.status==='running'&&finished)return 'failed';
+      return ({completed:'done',cancelled:'failed',skipped:'done'})[row.status]||row.status;
+    }
+    if(campus)return finished&&name===run.phase?'failed':'pending';
+    var index=order.indexOf(name),current=order.indexOf(run.phase);
+    if(current>=0&&index<current)return 'done';
+    return name===run.phase?'running':'pending';
+  }
+  function renderStages(run){
+    var el=document.getElementById('stages');
+    el.replaceChildren();
+    order.forEach(function(name){
+      var row=(run.stages||{})[name]||{};
+      var state=stateOf(name,run);
+      var li=document.createElement('li');
+      li.className='stage '+state;
+      var label=document.createElement('b');
+      label.textContent=stageLabels[name];
+      var detail=document.createElement('span');
+      detail.textContent=row.status==='skipped'?'已跳过':({done:'已完成',running:'进行中',failed:'失败',partial:'部分完成'})[state]||'等待';
+      if(Number.isFinite(row.seconds)) detail.textContent+=' · '+row.seconds.toFixed(1)+'s';
+      li.append(label,detail);
+      el.append(li);
+    });
+  }
   function renderSources(run){var el=document.getElementById('sources');el.replaceChildren();var rows=Object.keys(run.sources||{}).sort();var done=0;rows.forEach(function(name){var row=run.sources[name]||{};var state=row.status||'pending';if(!['pending','running'].includes(state))done++;var card=document.createElement('div');card.className='source';var line=document.createElement('div');line.className='source-line';var title=document.createElement('span');title.className='source-name';title.textContent=name;var status=document.createElement('span');status.className='source-state '+((state==='ok'||state==='empty')?'ok':(state==='failed'?'bad':''));status.textContent=state==='ok'?'完成':state==='empty'?'无命中':state==='running'?'抓取中':state==='pending'?'等待':state==='failed'?'失败':state;line.append(title,status);var detail=document.createElement('div');detail.className='source-detail';detail.textContent=(row.fetched==null?'—':row.fetched)+' 抓取 · '+(row.count==null?'—':row.count)+' 命中'+(row.ms?' · '+(row.ms/1000).toFixed(1)+'s':'');card.append(line,detail);el.append(card);});document.getElementById('source-summary').textContent=done+'/'+rows.length+' 完成';}
   function render(run){
     var busy=run.status==='running'||run.status==='queued';
@@ -114,15 +143,17 @@ button:hover{border-color:var(--accent);color:var(--accent)}
     document.querySelector('.live-kicker').hidden=campus;
     document.getElementById('run-id').textContent=run.id;
     document.getElementById('run-title').textContent=run.status==='completed'?'检索完成':
-      run.status==='failed'?'检索失败':run.status==='queued'?'检索排队中':
+      run.status==='partial'?'日报部分完成':run.status==='failed'?'检索失败':run.status==='queued'?'检索排队中':
       run.automatic?'自动检索进行中':'检索进行中';
     var label=run.status==='queued'?'排队中 · 第 '+run.queue_position+' 位':phaseLabels[run.phase]||'检索进行中';
     var done=order.filter(function(name){return stateOf(name,run)==='done';}).length;
     var current=order.indexOf(run.phase);
     var percent=Math.min(100,Math.round(((done+(current>=0?0.5:0))/order.length)*100));
     if(run.status==='queued')percent=0;
-    if(run.report_ready&&busy){label='日报已生成，正在完善摘要、地图或主题…';percent=Math.max(percent,90);}
+    if(run.report_ready&&busy&&run.status==='running')label='基础日报可读，正在完善摘要、地图或主题…';
     if(run.status==='completed'){label='检索完成';percent=100;}
+    if(run.status==='partial')label='可阅读已生成的日报';
+    if(run.status==='failed')label='检索已结束';
     document.getElementById('progress-label').textContent=label;
     document.getElementById('progress-percent').textContent=percent+'%';
     document.getElementById('progress-fill').style.width=percent+'%';
@@ -139,8 +170,9 @@ button:hover{border-color:var(--accent);color:var(--accent)}
     cancelRun.hidden=campus||run.status!=='running';
     if(run.status==='completed'){
       set(Number.isInteger(run.item_count)?'检索完成 · '+run.item_count+' 条结果':'检索完成',true);
-    }else if(run.status==='failed'){
-      set(run.error||'检索失败',false);
+    }else if(run.status==='failed'||run.status==='partial'){
+      var failure=({timeout:'超过运行时限',worker_error:'检索进程失败',expired:'超出补跑时限',schedule_disabled:'排程已关闭或暂停'})[run.reason];
+      set(failure||run.error||(run.status==='partial'?'日报可读，部分增强结果未生成。':'检索失败'),false);
     }else if(run.report_ready) set('日报已生成，可先查看已检索条目。',true);
     else set(label);
     if(elapsedTimer) clearInterval(elapsedTimer);
@@ -150,7 +182,12 @@ button:hover{border-color:var(--accent);color:var(--accent)}
     var response=await fetch(campus?'/api/reports':'/api/search/status',{cache:'no-store'});
     if(!response.ok)throw new Error();
     var data=await response.json();
-    if(campus) configured=data.configured;
+    if(campus){
+      configured=data.configured;
+      var schedule=document.getElementById('schedule-summary');
+      schedule.textContent=window.ndCampusScheduleText(data.schedule);
+      schedule.hidden=false;
+    }
     return data.search;
   }
   async function refresh(){
@@ -159,7 +196,7 @@ button:hover{border-color:var(--accent);color:var(--accent)}
     try{
       var run=await currentSearch();
       sharedBusy=!!run&&['running','queued'].includes(run.status);
-      if(sharedBusy||campus&&run&&['completed','failed'].includes(run.status))render(run);
+      if(sharedBusy||campus&&run&&['completed','partial','failed'].includes(run.status))render(run);
       else{
         setup.hidden=false;
         live.hidden=true;

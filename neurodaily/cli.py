@@ -42,7 +42,7 @@ def _measure_stage(timings, name, operation, *args, **kwargs):
         timings[name] = round(time.monotonic() - started, 3)
 
 
-def _enrich_report(result, timings):
+def _enrich_report(result, timings, live=None):
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
     from . import ai_summary, research_activity, sjtu_model, topic_map
@@ -60,17 +60,33 @@ def _enrich_report(result, timings):
             summaries = ai_summary.generate_all(report, settings)
         if summaries:
             report.ai_summary_meta = {"model": settings.get("model", ""), "languages": sorted(summaries)}
+        return bool(summaries) if managed else None
 
     stages = {"ai": summarize, "geolocation": research_activity.enrich_geography, "topics": topic_map.enrich_topics}
+    partial = False
+    if live:
+        for stage in stages:
+            live.stage(stage, "running")
     with ThreadPoolExecutor(max_workers=len(stages), thread_name_prefix="nd-enrich") as pool:
         futures = {pool.submit(_measure_stage, timings, stage, action, result): stage for stage, action in stages.items()}
         for future in as_completed(futures):
+            stage = futures[future]
             try:
-                future.result()
+                value = future.result()
             except Exception as exc:
-                if futures[future] == "topics":
+                state = "failed"
+                partial = True
+                if stage == "topics":
                     result.topic_status = "failed"
-                print(f"[neurodaily] ! {futures[future]} unavailable ({type(exc).__name__})", file=sys.stderr)
+                print(f"[neurodaily] ! {stage} unavailable ({type(exc).__name__})", file=sys.stderr)
+            else:
+                state = "skipped" if value is False or value is None else "completed"
+                if (stage == "ai" and value is False) or (stage == "topics" and result.topic_status == "unavailable"):
+                    state = "partial"
+                    partial = True
+            if live:
+                live.stage(stage, state, timings.get(stage))
+    return partial
 
 
 def cmd_run(args) -> int:
@@ -117,6 +133,7 @@ def _run_once(args, *, demo: bool) -> int:
         if _mode == "auto":
             _mode = os.environ.get("NEURODAILY_MODE", "manual")
         source_seconds = os.environ.get("NEURODAILY_CAMPUS_SOURCE_SECONDS")
+        live.stage("search", "running")
         result = _measure_stage(timings, "search", run, cfg, check_duplicate=True, record=True,
                                 force=not args.dedupe, mode=_mode, published_duplicate=True,
                                 source_seconds=int(source_seconds) if source_seconds else None,
@@ -126,12 +143,14 @@ def _run_once(args, *, demo: bool) -> int:
             print("    omit --dedupe to run the search again")
             return 0
         if failure := result.search_failure():
+            live.stage("search", "failed", timings["search"])
             if result.history_id:
                 history.save_stage_seconds(result.history_id, timings)
             print(f"[neurodaily] {failure}", file=sys.stderr)
             for error in result.errors:
                 print(f"    - {error}", file=sys.stderr)
             return 1
+        live.stage("search", "completed", timings["search"])
 
     result.report_locale = cfg.output.get("report_language") or "zh"
     fmt = cfg.output.get("filename_format") or "neurodaily_%Y-%m-%d.html"
@@ -160,17 +179,22 @@ def _run_once(args, *, demo: bool) -> int:
             if cfg.output.get("campus_report") == "live" and cfg.output.get("topic_map") is not False:
                 result.topic_status = "pending" if result.items else "insufficient"
             live.update(phase="report", item_count=len(result.items))
-            if _mode == "daily" or campus_summary:
+            if _mode == "daily" or cfg.output.get("campus_report") == "live":
                 _measure_stage(timings, "first_report", save_report, result, out_path, interim=True)
+                live.stage("first_report", "completed", timings["first_report"])
                 if result.history_id:
                     history.save_stage_seconds(result.history_id, timings)
                 print(f"[neurodaily] first report ready → {out_path}", flush=True)
                 result.report_revision += 1
                 if campus_summary and result.items:
                     live.update(phase="ai")
-            _enrich_report(result, timings)
+            partial = _enrich_report(result, timings, live)
+            if cfg.output.get("campus_report") == "live":
+                result.campus_publish_state = "partial" if partial else "final"
             live.update(phase="report")
+            live.stage("report", "running")
             path = _measure_stage(timings, "final_report", save_report, result, out_path, pending_delivery=True)
+            live.stage("report", "completed", timings["final_report"])
             published = True
         except OSError as error:
             print(f"[neurodaily] could not write the report: {error}", file=sys.stderr)
@@ -181,6 +205,9 @@ def _run_once(args, *, demo: bool) -> int:
                     history.end_report_enrichment(result.history_id, failed=True)
                 history.save_stage_seconds(result.history_id, timings)
         _measure_stage(timings, "index", index_saved_report, result)
+        live.stage("index", "completed", timings["index"])
+        if live.path and result.history_id:
+            history.save_stage_seconds(result.history_id, timings)
         if live.path and result.history_id:
             from .campus_run_view import save_evidence
 

@@ -241,11 +241,11 @@ def import_campus_report(filename: str, row: dict) -> None:
             return
         conn.execute("""INSERT INTO search_history
             (fingerprint, profile, started_at, finished_at, status, item_count,
-             source_counts, report_path, snapshot, report_revision)
-            VALUES (?, ?, ?, ?, 'completed', ?, ?, ?, ?, 2)""",
+             source_counts, report_path, snapshot, report_revision, stage_seconds)
+            VALUES (?, ?, ?, ?, 'completed', ?, ?, ?, ?, 2, ?)""",
                      (row["fingerprint"], row["profile"], row["started_at"], row["finished_at"],
                       int(row["item_count"]), json.dumps(row["source_counts"]), filename,
-                      json.dumps(snapshot, ensure_ascii=False)))
+                      json.dumps(snapshot, ensure_ascii=False), json.dumps(row.get("stage_seconds") or {})))
 
 
 def previous_comparable(run: dict, current: dict) -> dict | None:

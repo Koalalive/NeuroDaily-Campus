@@ -1,6 +1,7 @@
 server {
     listen 443 ssl;
     server_name 192.0.2.10;
+    include /etc/nginx/snippets/neurodaily-limit-server.inc;
 
     ssl_certificate     /etc/nginx/neurodaily/site.crt;
     ssl_certificate_key /etc/nginx/neurodaily/site.key;

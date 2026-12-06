@@ -14,7 +14,6 @@ import sqlite3
 import sys
 import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -35,7 +34,9 @@ from . import api_billing, app_settings, campus_sandbox, campus_schedule, config
 from .campus_accounts import Accounts, AuthenticationBusy, AuthGate, PASSWORD_MAX, PASSWORD_MIN, USERNAME
 from .campus_config import clean_configuration, workspace_config
 from .campus_optimization import CampusOptimizer
-from .campus_run_view import EVIDENCE_LIMIT, PROGRESS_LIMIT, evidence_path, ingest_evidence, progress_path, read_progress
+from .campus_queue import SearchQueue
+from .campus_run_view import (EVIDENCE_LIMIT, PROGRESS_LIMIT, close_base_report, evidence_path, ingest_evidence,
+                              progress_path, read_progress, report_state)
 from .campus_schedule import DailyRun, DailySettings
 from .campus_sharing import ReportInvites, invite_digest
 from .config import Config, ConfigurationChanged, revision_for, windows_with_hours
@@ -114,8 +115,7 @@ class Preferences(BaseModel):
     language: Literal["zh", "en", "ru"]
 
 
-@dataclass(frozen=True)
-class SearchJob:
+class SearchJob(BaseModel):
     settings: CampusSettings
     filename: str
     demo: bool = False
@@ -198,8 +198,7 @@ def _saved_schedules(data_dir: Path) -> dict[Path, CampusSettings]:
         except (OSError, ValueError):
             LOG.warning("Could not read a campus search configuration")
             continue
-        if settings.scheduled.enabled and not settings.paused:
-            schedules[workspace] = settings
+        schedules[workspace] = settings
     return schedules
 
 
@@ -351,6 +350,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     states = _ExpiringTokens(300, 256)
     jobs: dict[Path, tuple[SearchJob, asyncio.Task]] = {}
     pending: dict[Path, SearchJob] = {}
+    queue_store = SearchQueue(data_dir)
     schedules: dict[Path, CampusSettings] = {}
     last_runs: dict[Path, DailyRun | None] = {}
     schedule_updated = asyncio.Event()
@@ -371,24 +371,60 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             if job is not None:
                 payload.update(filename=job.filename, automatic=bool(job.daily))
             _save_json(path, {**payload, **values, "status": state})
-        except OSError:
+        except (OSError, ValueError):
             LOG.warning("Could not persist campus run status")
 
     def last_daily_run(workspace: Path) -> DailyRun | None:
         if workspace in last_runs:
             return last_runs[workspace]
-        attempt = _read_daily_run(workspace)
-        if workspace in schedules:
-            last_runs[workspace] = attempt
+        attempt = queue_store.daily(workspace.name) or _read_daily_run(workspace)
+        last_runs[workspace] = attempt
         return attempt
 
-    def save_daily_run(workspace: Path, attempt: DailyRun) -> None:
-        _save_json(workspace / "scheduled-run.json", attempt.model_dump(mode="json"))
-        if workspace in schedules:
+    def schedule_status(workspace: Path) -> dict:
+        saved = (workspace / "settings.json").is_file()
+        settings = schedules.get(workspace) or (_settings(workspace) if saved else CampusSettings())
+        timing = settings.scheduled
+        configured = saved and timing.enabled
+        enabled = configured and not settings.paused
+        last = last_daily_run(workspace) if saved else None
+        current = campus_schedule.campus_now()
+        due = campus_schedule.next_run(timing, last, current) if enabled else None
+        active = jobs.get(workspace)
+        queued = pending.get(workspace)
+        if not configured:
+            state = "disabled" if saved else "unsaved"
+        elif settings.paused:
+            state = "paused"
+        elif active and active[0].daily:
+            state = "running"
+        elif (queued and queued.daily) or (due and due <= current):
+            state = "waiting"
+        elif last and last.state == "failed" and due and due.date() == current.date():
+            state = "retrying"
+        else:
+            state = "scheduled"
+        return {"backend": "campus", "loaded": configured, "enabled": enabled, "paused": settings.paused,
+                "state": state, "schedule": f"{timing.hour:02d}:{timing.minute:02d}",
+                "next_run": due.isoformat() if due else None, "due_now": bool(due and due <= current),
+                "last_run": ({**last.model_dump(mode="json"), "status": last.state} if last else None)}
+
+    def complete_job(workspace: Path, job: SearchJob, state: str, reason: str | None = None):
+        now = campus_schedule.campus_now()
+        attempt = None
+        if job.daily:
+            daily_state = "failed" if reason else state
+            attempt = job.daily.model_copy(update={"state": daily_state, "attempts": job.daily.attempts + 1,
+                                                  "finished_at": now, "reason": reason})
+        persist_status(workspace, state, job=job, reason=reason, finished_at=now.isoformat())
+        queue_store.finish(workspace.name, job.filename, attempt)
+        if attempt:
             last_runs[workspace] = attempt
 
     async def generate(workspace: Path, job: SearchJob):
         state = "failed"
+        reason = None
+        report = workspace / "output" / job.filename
         try:
             config = presets[job.settings.preset]["config"]
             mode = "daily" if job.daily else "manual"
@@ -406,22 +442,26 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                         await run_in_threadpool(ingest_evidence, output / job.filename, effective["profile"], mode)
             else:
                 await _generate_report(workspace, job.settings, config, job.filename, demo=job.demo, mode=mode, **overrides)
-            state = "completed"
-        except (OSError, RuntimeError, asyncio.TimeoutError) as exc:
+            state = "partial" if report_state(report) == "partial" else "completed"
+        except Exception as exc:
+            reason = "timeout" if isinstance(exc, TimeoutError) else "worker_error"
             LOG.warning("Campus report failed (%s)", type(exc).__name__)
-        finally:
-            if job.daily and not stopping:
-                attempt = job.daily.model_copy(update={"state": state, "attempts": job.daily.attempts + 1,
-                                                       "finished_at": campus_schedule.campus_now()})
-                if workspace in schedules:
-                    last_runs[workspace] = attempt
+            saved = report_state(report)
+            if saved == "final":
+                state, reason = "completed", None
+            elif saved in {"base", "partial", "ended"}:
+                state = "partial"
                 try:
-                    save_daily_run(workspace, attempt)
+                    await run_in_threadpool(close_base_report, report)
                 except OSError:
-                    LOG.warning("Could not persist campus scheduled run result")
+                    LOG.warning("Could not finalize the partial campus report")
+        finally:
+            if not stopping:
+                try:
+                    complete_job(workspace, job, state, reason)
+                except sqlite3.Error:
+                    LOG.exception("Could not record campus job completion")
             jobs.pop(workspace, None)
-            persist_status(workspace, "interrupted" if stopping else state, job=job,
-                           finished_at=campus_schedule.campus_now().isoformat())
             start_jobs()
             schedule_updated.set()
 
@@ -429,13 +469,19 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         while not stopping and pending and len(jobs) < SEARCH_WORKERS:
             workspace = next(iter(pending))
             job = pending.pop(workspace)
-            progress_path(workspace / "output" / job.filename).unlink(missing_ok=True)
+            try:
+                progress_path(workspace / "output" / job.filename).unlink(missing_ok=True)
+            except OSError:
+                LOG.warning("Could not reset campus job progress")
             persist_status(workspace, "running", job=job, started_at=campus_schedule.campus_now().isoformat(),
-                           finished_at=None)
+                           finished_at=None, reason=None)
             jobs[workspace] = job, asyncio.create_task(generate(workspace, job))
 
     def enqueue(workspace: Path, job: SearchJob) -> str:
-        persist_status(workspace, "queued", job=job, started_at=None, finished_at=None)
+        queue_store.enqueue(workspace.name, job.filename, job.model_dump_json(), job.daily)
+        if job.daily:
+            last_runs[workspace] = job.daily
+        persist_status(workspace, "queued", job=job, started_at=None, finished_at=None, reason=None)
         pending[workspace] = job
         start_jobs()
         return "running" if workspace in jobs else "queued"
@@ -446,26 +492,60 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             for workspace, settings in schedules.items():
                 if len(pending) >= SEARCH_PENDING:
                     break
-                if workspace in jobs or workspace in pending:
+                if settings.paused or not settings.scheduled.enabled or workspace in jobs or workspace in pending:
                     continue
                 last = last_daily_run(workspace)
-                due = campus_schedule.next_run(settings.scheduled, last, current)
-                if due is None or due > current:
+                slot = campus_schedule.next_slot(settings.scheduled, last, current)
+                if slot is None or slot[0] > current:
                     continue
-                attempt = (last.model_copy(update={"state": "pending", "finished_at": None})
-                           if last and last.day == current.date()
-                           else DailyRun(day=current.date(), filename=_report_filename(current)))
+                _, day = slot
+                attempt = (last.model_copy(update={"state": "pending"})
+                           if last and last.day == day
+                           else DailyRun(day=day, filename=_report_filename(current)))
                 try:
-                    save_daily_run(workspace, attempt)
-                except OSError:
-                    LOG.warning("Could not persist campus scheduled run before submission")
-                    continue
-                enqueue(workspace, SearchJob(settings, attempt.filename, daily=attempt))
+                    enqueue(workspace, SearchJob(settings=settings, filename=attempt.filename, daily=attempt))
+                except sqlite3.Error:
+                    LOG.warning("Could not persist campus scheduled submission")
             try:
                 await asyncio.wait_for(schedule_updated.wait(), timeout=campus_schedule.POLL_SECONDS)
             except asyncio.TimeoutError:
                 pass
             schedule_updated.clear()
+
+    def recover_jobs():
+        current = campus_schedule.campus_now()
+        for owner, filename, payload in queue_store.jobs():
+            workspace = data_dir / owner
+            if (not WORKSPACE_NAME.fullmatch(owner) or workspace.is_symlink() or not workspace.is_dir()
+                    or not REPORT_NAME.fullmatch(filename)):
+                queue_store.finish(owner, filename)
+                continue
+            try:
+                job = SearchJob.model_validate_json(payload)
+            except ValueError:
+                LOG.warning("Invalid campus job snapshot")
+                queue_store.finish(owner, filename)
+                continue
+            if job.filename != filename or (job.daily and job.daily.filename != filename):
+                queue_store.finish(owner, filename)
+                continue
+            report = workspace / "output" / filename
+            saved = report_state(report)
+            if saved in {"final", "partial"}:
+                if not job.demo:
+                    with account_output(report.parent):
+                        ingest_evidence(report, workspace_config(job.settings, presets[job.settings.preset]["config"])["profile"],
+                                        "daily" if job.daily else "manual")
+                complete_job(workspace, job, "completed" if saved == "final" else "partial")
+            elif job.daily and (
+                not schedule_status(workspace)["enabled"] or not campus_schedule.can_catch_up(job.daily.day, current)
+            ):
+                close_base_report(report)
+                complete_job(workspace, job, "partial" if saved else "failed",
+                             "schedule_disabled" if not schedule_status(workspace)["enabled"] else "expired")
+            else:
+                pending[workspace] = job
+                persist_status(workspace, "queued", job=job, started_at=None, finished_at=None, reason=None)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -479,6 +559,8 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             if sandbox and model_key:
                 broker_socket = await stack.enter_async_context(campus_sandbox.model_gateway(model_key))
             schedules.update(await run_in_threadpool(_saved_schedules, data_dir))
+            await run_in_threadpool(recover_jobs)
+            start_jobs()
             scheduler = asyncio.create_task(run_schedules())
             optimization_pending.update(dict.fromkeys(
                 path for path in data_dir.iterdir() if WORKSPACE_NAME.fullmatch(path.name)
@@ -493,8 +575,6 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 optimization.cancel()
                 scheduler.cancel()
                 await asyncio.gather(scheduler, optimization, return_exceptions=True)
-                for workspace in pending:
-                    persist_status(workspace, "interrupted")
                 pending.clear()
                 tasks = [task for _, task in jobs.values()]
                 for task in tasks:
@@ -764,15 +844,12 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             config_revisions.record_account_revision(revision_dir, Config.from_dict(get_config(workspace)), origin, provenance)
         except (OSError, sqlite3.Error):
             LOG.warning("Campus configuration revision indexing deferred")
-        if settings.scheduled.enabled and not settings.paused:
-            schedules[workspace] = settings
-        else:
-            schedules.pop(workspace, None)
-            last_runs.pop(workspace, None)
+        schedules[workspace] = settings
         queued = pending.get(workspace)
         if queued and queued.daily and queued.settings != settings:
+            queue_store.finish(workspace.name, queued.filename)
             pending.pop(workspace)
-            persist_status(workspace, "interrupted")
+            persist_status(workspace, "interrupted", job=queued, reason="schedule_changed")
         schedule_updated.set()
 
     def put_config(workspace: Path, draft: dict, *, origin="settings", provenance=None) -> dict:
@@ -953,21 +1030,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
 
     @app.get("/api/launchd/status")
     async def desktop_schedule(workspace: Path = Depends(require_workspace)):
-        if not (workspace / "settings.json").is_file():
-            return {"backend": "campus", "loaded": False, "state": "unsaved"}
-        settings = _settings(workspace)
-        current = campus_schedule.campus_now()
-        if not settings.scheduled.enabled:
-            return {"backend": "campus", "loaded": False}
-        scheduled = settings.scheduled
-        time = f"{scheduled.hour:02d}:{scheduled.minute:02d}"
-        if settings.paused:
-            return {"backend": "campus", "loaded": True, "schedule": time, "paused": True, "state": "paused"}
-        due = campus_schedule.next_run(scheduled, last_daily_run(workspace), current)
-        active = jobs.get(workspace)
-        state = "running" if active and active[0].daily else "waiting" if due and due <= current else "scheduled"
-        return {"backend": "campus", "loaded": True, "schedule": time, "paused": False,
-                "state": state, "next_run": due.isoformat() if due else None}
+        return schedule_status(workspace)
 
     @app.post("/api/service/{action}")
     async def desktop_pause(action: Literal["pause", "resume"], workspace: Path = Depends(require_workspace)):
@@ -1010,7 +1073,10 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     async def reports(workspace: Path = Depends(require_workspace)):
         names = _report_names(workspace)
         status = workspace / "run-status.json"
-        result = json.loads(status.read_bytes()) if status.is_file() else {}
+        try:
+            result = json.loads(status.read_bytes())
+        except (OSError, ValueError):
+            result = {}
         active = jobs.get(workspace)
         waiting = pending.get(workspace)
         running, queued = active is not None, waiting is not None
@@ -1018,18 +1084,11 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         if not (running or queued) and status in {"running", "queued"}:
             status = "interrupted"
         active_job = active[0] if active else waiting
-        scheduled_settings = schedules.get(workspace)
-        last = last_daily_run(workspace) if scheduled_settings else None
-        current = campus_schedule.campus_now()
-        due = (campus_schedule.next_run(scheduled_settings.scheduled, last, current)
-               if scheduled_settings else None)
         response = {"running": running, "queued": queued, "status": status, "reports": names,
                     "configured": (workspace / "settings.json").is_file(),
                     "automatic": bool(active_job and active_job.daily),
                     "run_report": active_job.filename if active_job and active_job.filename in names else None,
-                    "schedule": {"enabled": scheduled_settings is not None,
-                                 "next_run": due.isoformat() if due else None,
-                                 "due_now": due is not None and due <= current}}
+                    "schedule": schedule_status(workspace)}
         if queued:
             response["queue_position"] = list(pending).index(workspace) + 1
         filename = active_job.filename if active_job else result.get("filename")
@@ -1039,7 +1098,8 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                                   "phase": progress.get("phase", "search"), "started_at": result.get("started_at"),
                                   "finished_at": result.get("finished_at"), "queue_position": response.get("queue_position"),
                                   "automatic": bool(active_job and active_job.daily),
-                                  "report_ready": filename in names, "report_url": "/reports/" + filename}
+                                  "report_ready": filename in names, "report_url": "/reports/" + filename,
+                                  "reason": result.get("reason")}
         if model_queue:
             response["model_queue"] = await run_in_threadpool(model_queue.status)
         return response
@@ -1055,7 +1115,10 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         if not run.demo and not (workspace / "settings.json").is_file():
             raise HTTPException(409, "请先保存个人检索设置")
         filename = _report_filename(campus_schedule.campus_now(), demo=run.demo)
-        state = enqueue(workspace, SearchJob(_settings(workspace), filename, demo=run.demo, hours=hours))
+        try:
+            state = enqueue(workspace, SearchJob(settings=_settings(workspace), filename=filename, demo=run.demo, hours=hours))
+        except sqlite3.Error:
+            raise HTTPException(503, "检索队列暂时无法保存，请稍后重试") from None
         return {"status": state, "task_id": filename}
 
     def private_report(filename: str, workspace: Path, *, framed: bool):
@@ -1150,7 +1213,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             return False
         if (active := jobs.get(workspace)) and active[0].filename == filename:
             return False
-        return True
+        return report_state(workspace / "output" / filename) in {"final", "legacy"}
 
     @app.get("/share/reports", response_class=HTMLResponse)
     async def share_reports(request: Request):
