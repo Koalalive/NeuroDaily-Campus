@@ -18,7 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 topics = ["scikit-learn>=1.4"]
-mcp = ["mcp>=1.30,<2"]
+mcp = ["mcp>=1.30,<3"]
 test = ["beautifulsoup4>=4.12", "soupsieve>=4.0"]
 
 [project.scripts]
