@@ -7,6 +7,7 @@
   <link rel="icon" href="/campus-assets/logo.png" type="image/png">
   <link rel="stylesheet" href="/campus-assets/campus.css">
   <style>.editorial-campus { {% include "editorial_theme.css.j2" %} }</style>
+  {% if reports is none and not error %}<script defer src="/campus-assets/share.js?v=1"></script>{% endif %}
 </head>
 <body>
   <header class="masthead">
@@ -41,10 +42,11 @@
       {% else %}
         <h1 id="share-title">使用邀请码</h1>
         {% if error %}<p class="auth-error" role="alert">{{ error }}</p>{% endif %}
-        <form method="post" action="/share/open">
+        <form id="share-form" method="post" action="/share/open">
           <label for="code">日报邀请码</label>
           <input id="code" name="code" required maxlength="24" autocomplete="off"
                  autocapitalize="none" spellcheck="false">
+          <input id="share-latest" name="latest" type="hidden" value="1" disabled>
           <button type="submit">查看日报</button>
         </form>
         <div class="auth-switch"><a href="/">返回登录</a></div>

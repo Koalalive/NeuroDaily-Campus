@@ -50,6 +50,7 @@ class DigestResult:
     geography: dict | None = None
     search_window: dict = field(default_factory=dict)
     topics: dict | None = None
+    topic_status: str = ""
     delta: dict | None = None
     profile_revision: str | None = None
 

@@ -1,0 +1,9 @@
+{% set copy = {
+  'zh': {'title': '◌ 主题景观', 'pending': '正在生成主题景观，日报将在检索完成后刷新。', 'insufficient': '可用文本不足，或本次结果无法区分主题。主题建模至少需要 8 条有效记录。', 'unavailable': '服务器缺少主题建模依赖。', 'failed': '本次主题景观生成失败。'},
+  'en': {'title': '◌ Topic landscape', 'pending': 'The topic landscape is being generated. The report will refresh after the run.', 'insufficient': 'At least eight usable records and distinct terms are needed to identify themes.', 'unavailable': 'The server is missing the topic modelling dependency.', 'failed': 'The topic landscape could not be generated for this report.'},
+  'ru': {'title': '◌ Тематический ландшафт', 'pending': 'Тематический ландшафт готовится. Отчёт обновится после выполнения.', 'insufficient': 'Для выделения тем нужно не менее восьми пригодных записей и различимые термины.', 'unavailable': 'На сервере отсутствует библиотека тематического моделирования.', 'failed': 'Не удалось построить тематический ландшафт для этого отчёта.'},
+}.get(language) %}
+<section id="topic-map" data-topic-status="{{ status }}" data-no-i18n>
+  <h2 class="sec-title">{{ copy.title }}</h2>
+  <p class="sub">{{ copy[status] }}</p>
+</section>

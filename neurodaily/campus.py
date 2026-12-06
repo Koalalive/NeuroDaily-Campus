@@ -62,6 +62,8 @@ SESSION_COOKIE = "__Host-neurodaily-campus"
 TUNNEL_SESSION_COOKIE = "neurodaily-campus-tunnel-session"
 SHARE_COOKIE = "__Host-neurodaily-campus-share"
 TUNNEL_SHARE_COOKIE = "neurodaily-campus-tunnel-share"
+PROJECT_REPOSITORY = "https://github.com/Koalalive/NeuroDaily-Campus"
+PROJECT_HOME = "https://koalalive.github.io/neurodaily/"
 STATE_COOKIE = "__Host-neurodaily-login"
 REPORT_NAME = re.compile(r"neurodaily_campus_\d{8}T\d{6}Z-[0-9a-f]{16}(?:-demo)?\.html")
 WORKSPACE_NAME = re.compile(r"(?:local-[0-9a-f]{32}|[0-9a-f]{64})")
@@ -803,7 +805,8 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
 
     @app.get("/api/ai/settings")
     async def desktop_ai_settings(_workspace: Path = Depends(require_workspace)):
-        return {"enabled": model_key is not None, "model": sjtu_model.MODEL if model_key else ""}
+        return {"enabled": model_key is not None, "model": sjtu_model.MODEL if model_key else "",
+                "display_name": "DeepSeek V4 Flash" if model_key else ""}
 
     @app.post("/api/config")
     async def desktop_config_save(draft: dict, request: Request, workspace: Path = Depends(require_workspace)):
@@ -1074,7 +1077,17 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
 
     @app.post("/api/report-sharing", status_code=201)
     def share_create(workspace: Path = Depends(require_workspace)):
-        return {"active": True, "code": invites.rotate(workspace.name)}
+        profile = get_config(workspace)["profile"]
+        subject = next((preset["label"] for preset in presets.values() if preset["config"]["profile"] == profile),
+                       profile)
+        code = invites.rotate(workspace.name)
+        link = f"{origin}/share#invite={code}"
+        message = (f"点击链接即可在校园网查看「{subject}」科研日报。\n"
+                   f"{link}\n\n"
+                   "本服务由 NeuroDaily（神通寰宇）项目提供。\n"
+                   f"GitHub：{PROJECT_REPOSITORY}\n"
+                   f"项目主页：{PROJECT_HOME}")
+        return {"active": True, "code": code, "url": link, "message": message}
 
     @app.delete("/api/report-sharing")
     def share_revoke(workspace: Path = Depends(require_workspace)):
@@ -1090,8 +1103,11 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         return path if path.is_dir() and not path.is_symlink() else None
 
     def share_page(*, error="", files=None, status=200):
+        headers = {"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                   "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+                   "Referrer-Policy": "no-referrer"}
         return HTMLResponse(TEMPLATES.get_template("campus_share.html.j2").render(error=error, reports=files),
-                            status_code=status)
+                            status_code=status, headers=headers)
 
     @app.get("/share", response_class=HTMLResponse)
     async def share_landing():
@@ -1100,15 +1116,24 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     @app.post("/share/open")
     async def share_open(request: Request):
         try:
-            code = parse_qs((await request.body()).decode(), max_num_fields=1).get("code", [""])[0].strip()
+            values = parse_qs((await request.body()).decode(), max_num_fields=2)
+            code = values.get("code", [""])[0].strip()
         except (UnicodeDecodeError, ValueError):
+            values = {}
             code = ""
         digest = invite_digest(code)
         owner = await run_in_threadpool(invites.lookup, digest) if digest else None
         if not owner:
             return share_page(error="邀请码不正确，或已被撤销。", status=403)
         share_sessions.read(request.cookies.get(share_cookie, ""), consume=True)
-        response = RedirectResponse("/share/reports", status_code=303)
+        destination = "/share/reports"
+        if values.get("latest") == ["1"] and WORKSPACE_NAME.fullmatch(owner):
+            workspace = data_dir / owner
+            if workspace.is_dir() and not workspace.is_symlink():
+                latest = next((name for name in _report_names(workspace) if can_share(name, workspace)), None)
+                if latest:
+                    destination += "/" + latest
+        response = RedirectResponse(destination, status_code=303)
         response.set_cookie(share_cookie, share_sessions.issue(digest), max_age=share_sessions.ttl,
                             secure=https, httponly=True, samesite="lax")
         return response

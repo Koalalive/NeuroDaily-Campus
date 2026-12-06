@@ -109,10 +109,11 @@ def render_html(result: DigestResult, config: Config | None = None, *, locale: s
                 html = _place_research_map(html, env, report_activity(result, _external_url), language)
             except Exception:
                 logging.getLogger(__name__).exception("Could not render research map")
-            try:
-                html = _place_topic_map(html, env, getattr(result, "topics", None), language)
-            except Exception:
-                logging.getLogger(__name__).exception("Could not render topic map")
+        try:
+            status = result.topic_status if ctx["campus_report"] == "live" else ""
+            html = _place_topic_map(html, env, getattr(result, "topics", None), language, status=status)
+        except Exception:
+            logging.getLogger(__name__).exception("Could not render topic map")
         return localize_document(_inject_graph_links(html), language)
     except Exception:
         return localize_document(_fallback_plain(result), language)
@@ -132,10 +133,14 @@ def _place_research_map(html: str, env, activity: dict, language: str) -> str:
     return html[:offset] + "\n" + section + html[offset:]
 
 
-def _place_topic_map(html: str, env, topics: dict | None, language: str) -> str:
-    if not topics or not topics.get("enabled") or not topics.get("points"):
+def _place_topic_map(html: str, env, topics: dict | None, language: str, *, status="") -> str:
+    if topics and topics.get("enabled") and topics.get("points"):
+        block = env.get_template("topic_map.html.j2").render(topics=topics, language=language)
+    elif status:
+        block = env.get_template("topic_status.html.j2").render(status=status, language=language)
+    else:
         return html
-    block = env.get_template("topic_map.html.j2").render(topics=topics, language=language)
+    html = html.replace('href="#topic-map" hidden', 'href="#topic-map"', 1)
     section = re.search(r'<section id="research-activity"(?=[\s>])[^>]*>.*?</section>', html, re.S)
     if section is not None:
         return html[:section.end()] + "\n" + block + html[section.end():]

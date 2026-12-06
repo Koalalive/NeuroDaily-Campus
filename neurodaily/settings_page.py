@@ -116,7 +116,7 @@ html { color-scheme: dark; scrollbar-color: #3a4352 #0b0b0c; scrollbar-width: th
   </section>
   <section data-campus-only>
     <h2>日报共享</h2>
-    <p class="desc">同学可在校园版首页输入邀请码，阅读你的正式日报。生成新邀请码会使旧码失效。</p>
+    <p class="desc">同学可在校园网点击分享链接，直接阅读你的最新日报。生成新邀请码会使旧链接失效。</p>
     <div class="inline">
       <button type="button" id="create_share">生成邀请码</button>
       <button type="button" id="revoke_share" hidden>撤销邀请码</button>
@@ -125,8 +125,9 @@ html { color-scheme: dark; scrollbar-color: #3a4352 #0b0b0c; scrollbar-width: th
     <label for="share_code" id="share_code_label" hidden>邀请码</label>
     <div class="inline" id="share_code_row" hidden>
       <input id="share_code" readonly autocomplete="off" spellcheck="false">
-      <button type="button" id="copy_share">复制邀请码</button>
+      <button type="button" id="copy_share">复制链接</button>
     </div>
+    <textarea id="share_message" readonly hidden aria-label="分享文案" rows="5"></textarea>
     <p id="share_status" class="hint" role="status"></p>
   </section>
   <section>
@@ -478,11 +479,14 @@ if(CAMPUS){
   const create=document.getElementById('create_share');
   const revoke=document.getElementById('revoke_share');
   const code=document.getElementById('share_code');
+  const message=document.getElementById('share_message');
   const status=document.getElementById('share_status');
   function updateShare(data){
     create.textContent=data.active?'生成新邀请码':'生成邀请码';
     revoke.hidden=!data.active;
     code.value=data.code||'';
+    message.value=data.message||'';
+    message.hidden=true;
     document.getElementById('share_code_label').hidden=!data.code;
     document.getElementById('share_code_row').hidden=!data.code;
   }
@@ -500,9 +504,9 @@ if(CAMPUS){
   revoke.onclick=()=>shareRequest('DELETE');
   document.getElementById('copy_share').onclick=async()=>{
     try{
-      await navigator.clipboard.writeText(code.value);
-      status.textContent='邀请码已复制。';
-    }catch(_){code.select();status.textContent='请复制已选中的邀请码。';}
+      await navigator.clipboard.writeText(message.value);
+      status.textContent='已复制分享链接和文案。';
+    }catch(_){message.hidden=false;message.select();status.textContent='请复制已选中的分享文案。';}
   };
   shareRequest('GET');
 }
@@ -1568,7 +1572,7 @@ async function loadAi(){
     if(CAMPUS){
       el('ai_enabled').disabled=!settings.enabled;
       el('managed-ai').textContent=settings.enabled
-        ? '校方模型 · '+settings.model+' · 由服务器统一管理'
+        ? '校方模型 · '+settings.display_name+' · 由服务器统一管理'
         : '校园服务当前未配置摘要模型。';
       return;
     }

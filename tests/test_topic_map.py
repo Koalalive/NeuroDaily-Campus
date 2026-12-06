@@ -1,14 +1,26 @@
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from neurodaily.campus_topics import restore_topic_map
 from neurodaily.digest import DigestResult
 from neurodaily.models import Item
 from neurodaily.demo import build_result
+from neurodaily.render import render_html
 from neurodaily.topic_map import _labels, available, build_topics, enrich_topics, tokenize
 
 
 class TopicMapTests(unittest.TestCase):
+    def test_live_campus_report_shows_topic_progress(self):
+        result = build_result()
+        result.config.output["campus_report"] = "live"
+        result.topic_status = "pending"
+        report = render_html(result)
+        self.assertIn('id="topic-map" data-topic-status="pending"', report)
+        self.assertNotIn('href="#topic-map" hidden', report)
+
     def test_model_annotations_are_language_specific_and_skip_empty_topics(self):
         topics = [{"id": 0, "size": 4, "label": "default", "terms": ["stimulation"], "examples": ["A study"]},
                   {"id": 1, "size": 0, "label": "empty", "terms": [], "examples": []}]
@@ -99,6 +111,30 @@ class TopicMapTests(unittest.TestCase):
         self.assertEqual(len(data["points"]), 12)
         self.assertGreaterEqual(len(data["topics"]), 2)
         self.assertTrue(all("url" in point and "x" in point for point in data["points"]))
+
+    @unittest.skipUnless(available(), "scikit-learn is optional")
+    def test_archived_report_can_restore_missing_topic_landscape(self):
+        records = {
+            str(index): {"title": f"Study {index}: {text}", "summary": text, "kind": "paper"}
+            for index, text in enumerate((["epilepsy stimulation seizures", "retinal imaging screening"] * 6))
+        }
+        map_section = ('<section id="research-activity"><script type="application/json" id="nd-research-data">'
+                       + json.dumps({"records": records}) + '</script></section>')
+        paper_section = '<section id="papers">Original archive record</section>'
+        previous = ('<html lang="zh-CN"><main>' + map_section
+                    + '<section id="topic-map" data-topic-status="pending">Pending</section>'
+                    + paper_section + '</main></html>')
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / "report.html"
+            report.write_text(previous, encoding="utf-8")
+            self.assertEqual(restore_topic_map(report), "restored")
+            restored = report.read_text(encoding="utf-8")
+            self.assertIn(map_section, restored)
+            self.assertIn(paper_section, restored)
+            self.assertIn('id="nd-topic-data"', restored)
+            self.assertEqual(restored.count('id="topic-map"'), 1)
+            self.assertEqual(restore_topic_map(report), "present")
+            self.assertEqual(report.read_text(encoding="utf-8"), restored)
 
 
 if __name__ == "__main__":

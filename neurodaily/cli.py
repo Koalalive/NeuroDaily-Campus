@@ -68,6 +68,8 @@ def _enrich_report(result, timings):
             try:
                 future.result()
             except Exception as exc:
+                if futures[future] == "topics":
+                    result.topic_status = "failed"
                 print(f"[neurodaily] ! {futures[future]} unavailable ({type(exc).__name__})", file=sys.stderr)
 
 
@@ -155,6 +157,8 @@ def _run_once(args, *, demo: bool) -> int:
             from .sjtu_model import configured as managed_model
 
             campus_summary = cfg.output.get("campus_report") == "live" and managed_model()
+            if cfg.output.get("campus_report") == "live" and cfg.output.get("topic_map") is not False:
+                result.topic_status = "pending" if result.items else "insufficient"
             live.update(phase="report", item_count=len(result.items))
             if _mode == "daily" or campus_summary:
                 _measure_stage(timings, "first_report", save_report, result, out_path, interim=True)

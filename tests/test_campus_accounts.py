@@ -150,6 +150,9 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         generated = await alice.post("/api/report-sharing")
         self.assertEqual(generated.status_code, 201)
         code = generated.json()["code"]
+        self.assertEqual(generated.json()["url"], ORIGIN + "/share#invite=" + code)
+        self.assertIn("「肿瘤学」科研日报", generated.json()["message"])
+        self.assertIn("https://github.com/Koalalive/NeuroDaily-Campus", generated.json()["message"])
         self.assertNotIn(code, (self.root / "report-invites.sqlite3").read_bytes().decode("latin1"))
         self.assertEqual((await guest.get("/share/reports")).status_code, 303)
         self.assertEqual((await guest.post("/share/open", data={"code": code})).status_code, 303)
@@ -160,6 +163,8 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         report = await guest.get("/share/reports/" + alice_name)
         self.assertIn("Alice's report", report.text)
         self.assertIn("sandbox", report.headers["content-security-policy"])
+        opened = await guest.post("/share/open", data={"code": code, "latest": "1"})
+        self.assertEqual(opened.headers["location"], "/share/reports/" + alice_name)
         self.assertEqual((await guest.get("/share/reports/" + bob_name)).status_code, 404)
         self.assertEqual((await guest.get("/api/config")).status_code, 401)
         self.assertEqual((await guest.get("/api/optimization")).status_code, 401)

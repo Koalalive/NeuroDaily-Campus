@@ -272,7 +272,10 @@ def build_topics(result: DigestResult, *, chat=None, labeler: tuple[str, str] | 
 
     vectorizer = CountVectorizer(tokenizer=tokenize, token_pattern=None, lowercase=False,
                                  max_features=5000, min_df=2, max_df=0.90)
-    matrix = vectorizer.fit_transform(corpus)
+    try:
+        matrix = vectorizer.fit_transform(corpus)
+    except ValueError:
+        return None
     if matrix.shape[1] < 2:
         return None
     n_topics = min(30, max(2, round(math.sqrt(len(docs)))))
@@ -357,4 +360,6 @@ def enrich_topics(result: DigestResult, *, force: bool = False) -> bool:
                                                     profile=result.config_profile, temperature=0)
     result.topics = build_topics(result, chat=chat, labeler=labeler, force=force,
                                  topic_concurrency=topic_concurrency)
+    if result.topics is None:
+        result.topic_status = "insufficient" if available() else "unavailable"
     return result.topics is not None
