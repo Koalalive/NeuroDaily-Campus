@@ -9,6 +9,8 @@ from .sjtu_model import key_path
 
 
 class CampusOptimizer(Optimizer):
+    account_history = True
+
     def __init__(self, workspace: Path, read_config, commit_settings):
         super().__init__(str(workspace / "settings.json"), Store(workspace / "output" / "search_optimization.db"))
         self.workspace = workspace

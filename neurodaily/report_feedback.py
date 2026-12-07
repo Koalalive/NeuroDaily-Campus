@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import date
 from hashlib import sha256
+from html import escape
+import json
 from pathlib import Path
 import re
 
@@ -14,7 +16,7 @@ from . import history
 from .records import record_ids
 from .report_pages import PAGE_SIZE, SECTIONS, read_report
 
-ASSET_URL = "/static/report/feedback.js?v=3"
+ASSET_URL = "/static/report/feedback.js?v=4"
 _RUN_META = re.compile(r'<meta name="nd-report-run-id" content="([1-9][0-9]{0,17})">')
 _KINDS = {"paper", "trial", "news", "policy", "funding", "drug", "device", "conference"}
 
@@ -76,32 +78,45 @@ def attach_controls(html: str, path: Path, profile: str | None, *, compact=None,
         html = compact(run_id)
     revision = row["report_revision"] or 1
     enriching = ' data-enriching="true"' if row["report_enriching"] and not row.get("task") else ""
-    controls = (f'<div id="nd-report-feedback" data-run-id="{run_id}" data-revision="{revision}"{enriching} hidden></div>'
+    diagnostic_sources = ""
+    if campus_run_id is not None:
+        names = escape(json.dumps(sorted(_source_evidence(row)), ensure_ascii=False), quote=True)
+        diagnostic_sources = f' data-diagnostic-sources="{names}"'
+    controls = (f'<div id="nd-report-feedback" data-run-id="{run_id}" data-revision="{revision}"'
+                f'{enriching}{diagnostic_sources} hidden></div>'
                 f'<script src="{ASSET_URL}" defer></script>')
     if "</body>" not in html:
         return html, False
     return html.replace("</body>", controls + "</body>", 1), True
 
 
-def agent_context(profile: str, run_id: int, *, source=None, record=None, include_entry=False) -> dict:
-    """Resolve an Agent workbench link against the same profile's saved report."""
+def _source_evidence(row: dict) -> dict:
+    observed = (row.get("task") or {}).get("sources") or {}
+    saved = (row.get("snapshot") or {}).get("sources") or []
+    if not isinstance(observed, dict):
+        observed = {}
+    return {**{name: value for name, value in observed.items() if isinstance(value, dict)},
+            **{item["source"]: item for item in saved
+               if isinstance(item, dict) and isinstance(item.get("source"), str)}}
+
+
+def agent_context(profile: str | None, run_id: int, *, source=None, record=None, include_entry=False) -> dict:
+    """Resolve a report in the current workspace and optional profile."""
     row = _formal_report(run_id, profile)
     if row is None and source and not record and 0 < run_id <= 2**63 - 1:
         candidate = history.get_run(run_id) or {}
-        if candidate.get("profile") == profile and (candidate.get("task") or {}).get("mode") in {"manual", "daily"}:
+        if (profile is None or candidate.get("profile") == profile) and (
+                candidate.get("task") or {}).get("mode") in {"manual", "daily"}:
             row = candidate
     if row is None:
         raise LookupError("Report evidence not found")
     snapshot = row.get("snapshot") or {}
-    sources = {item.get("source"): item for item in snapshot.get("sources") or []
-               if isinstance(item, dict) and isinstance(item.get("source"), str)}
-    if source and source not in sources:
-        observed = ((row.get("task") or {}).get("sources") or {}).get(source)
-        if isinstance(observed, dict):
-            sources[source] = observed
+    sources = _source_evidence(row)
     if source and source not in sources:
         raise LookupError("Source evidence not found")
     result = {"history_run_id": run_id}
+    if profile is None:
+        result["report_profile"] = row["profile"]
     if record:
         selected = next((item for item in snapshot.get("records") or []
                          if isinstance(item, dict) and record_key(item) == record), None)
@@ -195,9 +210,9 @@ def router(optimizer=None, *, dependency=None, match_embedded_id=True, expected_
     @api.get("/{run_id}/agent-context")
     def fetch_agent_context(run_id: int, source: str | None = Query(None, min_length=1, max_length=160),
                             record: str | None = Query(None, pattern=r"^[0-9a-f]{64}$"), engine=Depends(dependency)):
-        _, config = engine.current()
+        profile = engine.current()[1].profile if match_embedded_id else None
         try:
-            context = agent_context(config.profile, run_id, source=source, record=record, include_entry=True)
+            context = agent_context(profile, run_id, source=source, record=record, include_entry=True)
         except LookupError:
             return unavailable()
         return JSONResponse(context, headers={"Cache-Control": "no-store"})

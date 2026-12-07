@@ -66,7 +66,7 @@ def historical_attribution(profile, run_id=None):
         run = history.get_run(entry["id"]) if entry else None
     else:
         run = history.get_run(run_id)
-        if not run or run["profile"] != profile or not run.get("snapshot"):
+        if not run or (profile is not None and run["profile"] != profile) or not run.get("snapshot"):
             raise LookupError("Search history not found in this profile")
     if not run:
         return [], []
@@ -272,6 +272,8 @@ def _propose(run, evidence, context, base):
 
 
 class Optimizer:
+    account_history = False
+
     def __init__(self, config_path: str | None = None, store: Store | None = None):
         self.config_path = config_path
         self.store = store or Store()
@@ -295,7 +297,8 @@ class Optimizer:
         if history_run_id is not None:
             from .report_feedback import agent_context
 
-            handoff = agent_context(base.profile, history_run_id, source=source, record=record)
+            handoff = agent_context(None if self.account_history else base.profile, history_run_id,
+                                    source=source, record=record)
         elif source or record:
             raise ValueError("A report run ID is required for source or record evidence")
         registry = registry_for(base)
@@ -308,7 +311,8 @@ class Optimizer:
             if row["source"] in registry:
                 priorities[row["source"]] += 1 if row["relevant"] else 2
         suggested = [name for name, _ in priorities.most_common(3)]
-        source_hint = (handoff or {}).get("source")
+        context = handoff or {}
+        source_hint = context.get("source") if context.get("report_profile", base.profile) == base.profile else None
         source_order = [*focus_sources, *((source_hint,) if source_hint in registry else ()), *mentioned, *suggested]
         return list(dict.fromkeys(source_order)), feedback, handoff
 
@@ -414,7 +418,8 @@ class Optimizer:
         run = self.store.get(scope, conversation_id=conversation)
         attributions, evidence = (run or {}).get("attributions", []), (run or {}).get("evidence", [])
         if history_run_id is not None or not attributions or not evidence:
-            historical_rules, historical_sources = historical_attribution(base.profile, history_run_id)
+            profile = None if self.account_history and history_run_id is not None else base.profile
+            historical_rules, historical_sources = historical_attribution(profile, history_run_id)
             attributions = historical_rules if history_run_id is not None else attributions or historical_rules
             evidence = historical_sources if history_run_id is not None else evidence or historical_sources
         history_runs = [{"id": row["id"], "date": row["started_at"], "item_count": row["item_count"]}

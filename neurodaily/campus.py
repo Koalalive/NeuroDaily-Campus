@@ -370,10 +370,17 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     broker_socket = None
     presets = dict(zip(("neuroscience", "oncology", "critical-care"), research_presets()))
 
+    def read_status(workspace: Path) -> dict:
+        try:
+            value = json.loads((workspace / "run-status.json").read_bytes())
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
     def persist_status(workspace: Path, state: str, *, job: SearchJob | None = None, **values) -> None:
         try:
             path = workspace / "run-status.json"
-            previous = json.loads(path.read_bytes()) if path.is_file() else {}
+            previous = read_status(workspace)
             payload = previous if job is None or previous.get("filename") == job.filename else {}
             if job is not None:
                 payload.update(filename=job.filename, automatic=bool(job.daily))
@@ -424,8 +431,22 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             daily_state = "failed" if reason else state
             attempt = job.daily.model_copy(update={"state": daily_state, "attempts": job.daily.attempts + 1,
                                                   "finished_at": now, "reason": reason})
+        report = workspace / "output" / job.filename
+        progress = read_progress(report)
+        previous = read_status(workspace)
+        started_at = previous.get("started_at") if previous.get("filename") == job.filename else None
+        duration = None
+        if isinstance(started_at, str) and reason not in {"expired", "schedule_disabled"}:
+            try:
+                duration = max(0, round((now - datetime.fromisoformat(started_at)).total_seconds(), 1))
+            except (TypeError, ValueError):
+                pass
         outcome = {"filename": job.filename, "status": state, "reason": reason,
-                   "finished_at": now.isoformat(), "automatic": bool(job.daily), "evidence_ready": evidence_ready}
+                   "finished_at": now.isoformat(), "automatic": bool(job.daily), "evidence_ready": evidence_ready,
+                   "attempt": attempt.attempts if attempt else 1, "duration_seconds": duration,
+                   "report_ready": report_state(report) is not None, "item_count": progress.get("item_count", "—"),
+                   "source_counts": {source: row["count"] for source, row in progress.get("sources", {}).items()
+                                     if "count" in row}}
         queue_store.finish(workspace.name, job.filename, attempt, outcome)
         persist_status(workspace, state, job=job, reason=reason, finished_at=outcome["finished_at"],
                        evidence_ready=evidence_ready)
@@ -445,6 +466,12 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         evidence_ready = None
         report = workspace / "output" / job.filename
         try:
+            if job.daily and not campus_schedule.can_catch_up(job.daily.day, campus_schedule.campus_now()):
+                reason = "expired"
+                if report_state(report):
+                    state = "partial"
+                    await run_in_threadpool(close_base_report, report)
+                return
             config = presets[job.settings.preset]["config"]
             mode = "daily" if job.daily else "manual"
             overrides = {"hours": job.hours} if job.hours is not None else {}
@@ -718,16 +745,22 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             return RedirectResponse("/", status_code=303)
         names = set(_report_names(workspace))
         rows = []
-        results = {value["filename"]: value for value in await run_in_threadpool(queue_store.history, workspace.name)}
-        for name in (names | results.keys()):
+        results = await run_in_threadpool(queue_store.history, workspace.name)
+        known = {value["filename"] for value in results}
+        results.extend({"filename": name} for name in names - known)
+        for saved in results:
+            name = saved["filename"]
+            if not REPORT_NAME.fullmatch(name):
+                continue
             progress = read_progress(workspace / "output" / name)
-            saved = results.get(name, {})
-            rows.append({**saved, "report_path": name if name in names else "",
+            available = name in names and saved.get("report_ready", True)
+            rows.append({**saved, "report_path": name if available else "",
                          "status": saved.get("status", "report_ready"),
-                         "item_count": progress.get("item_count", "—"),
+                         "item_count": saved.get("item_count", progress.get("item_count", "—")),
                          "finished_at": saved.get("finished_at") or _report_time(name).isoformat(),
-                         "source_counts": {source: row["count"] for source, row in progress.get("sources", {}).items()
-                                           if "count" in row}})
+                         "source_counts": saved.get("source_counts", {
+                             source: row["count"] for source, row in progress.get("sources", {}).items() if "count" in row
+                         })})
         rows.sort(key=lambda row: row["finished_at"], reverse=True)
         for index, row in enumerate(rows, 1):
             row["id"] = index
@@ -1107,11 +1140,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     @app.get("/api/reports")
     async def reports(workspace: Path = Depends(require_workspace)):
         names = _report_names(workspace)
-        status = workspace / "run-status.json"
-        try:
-            result = json.loads(status.read_bytes())
-        except (OSError, ValueError):
-            result = {}
+        result = read_status(workspace)
         active = jobs.get(workspace)
         waiting = pending.get(workspace)
         running, queued = active is not None, waiting is not None

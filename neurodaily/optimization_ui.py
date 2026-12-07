@@ -17,7 +17,7 @@ def render_agent(*, campus: bool = False) -> str:
 
 
 OPTIMIZATION_HEAD = """<link rel="stylesheet" href="/static/optimization/workbench.css?v=4">
-<script type="module" src="/static/optimization/workbench.js?v=9"></script>"""
+<script type="module" src="/static/optimization/workbench.js?v=10"></script>"""
 
 OPTIMIZATION_WORKBENCH = """
 <div id="optimization-workbench" data-workbench-version="5" data-no-i18n aria-labelledby="optimization-title">

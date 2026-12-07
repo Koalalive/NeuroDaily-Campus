@@ -35,6 +35,15 @@ class SearchQueue:
                     payload TEXT NOT NULL,
                     PRIMARY KEY (workspace, filename)
                 );
+                CREATE TABLE IF NOT EXISTS run_attempts (
+                    workspace TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    attempt INTEGER NOT NULL,
+                    finished_at TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    PRIMARY KEY (workspace, filename, attempt)
+                );
+                CREATE INDEX IF NOT EXISTS run_attempts_recent ON run_attempts(workspace, finished_at DESC);
             """)
 
     @contextmanager
@@ -63,15 +72,37 @@ class SearchQueue:
             if removed:
                 self.save_daily(db, workspace, daily)
                 if outcome:
+                    attempt = outcome["attempt"]
+                    if attempt > 1:
+                        previous = db.execute(
+                            "SELECT finished_at, payload FROM run_history WHERE workspace=? AND filename=?",
+                            (workspace, filename),
+                        ).fetchone()
+                        if previous:
+                            prior = {**json.loads(previous[1]), "attempt": attempt - 1}
+                            db.execute("INSERT OR IGNORE INTO run_attempts VALUES (?, ?, ?, ?, ?)",
+                                       (workspace, filename, attempt - 1, previous[0], json.dumps(prior)))
+                    payload = json.dumps(outcome)
+                    db.execute("INSERT INTO run_attempts VALUES (?, ?, ?, ?, ?)",
+                               (workspace, filename, attempt, outcome["finished_at"], payload))
                     db.execute("""INSERT INTO run_history VALUES (?, ?, ?, ?)
                                   ON CONFLICT(workspace, filename) DO UPDATE SET
                                       finished_at=excluded.finished_at, payload=excluded.payload""",
-                               (workspace, filename, outcome["finished_at"], json.dumps(outcome)))
+                               (workspace, filename, outcome["finished_at"], payload))
 
     def history(self, workspace: str):
         with self.connect() as db:
-            rows = db.execute("SELECT payload FROM run_history WHERE workspace=? ORDER BY finished_at DESC LIMIT 50",
-                              (workspace,)).fetchall()
+            rows = db.execute("""
+                SELECT payload, finished_at FROM run_attempts WHERE workspace=?
+                UNION ALL
+                SELECT payload, finished_at FROM run_history AS summary WHERE workspace=?
+                AND NOT EXISTS (
+                    SELECT 1 FROM run_attempts AS attempt
+                    WHERE attempt.workspace=summary.workspace AND attempt.filename=summary.filename
+                    AND attempt.finished_at >= summary.finished_at
+                )
+                ORDER BY finished_at DESC LIMIT 50
+            """, (workspace, workspace)).fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def outcome(self, workspace: str, filename: str):

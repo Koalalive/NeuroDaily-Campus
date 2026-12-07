@@ -1,4 +1,4 @@
-import {t} from './workbench-copy.js?v=6';
+import {t} from './workbench-copy.js?v=7';
 
 export const categories = ['all', 'paper', 'trial', 'news', 'industry', 'conference'];
 const categoryMap = {
@@ -335,7 +335,13 @@ export function renderPlan(plan) {
   row('planFormalManual', formatHours(formal.manual_hours));
   row('planOtherLookback', formal.other_lookback_hours != null && t('planHours', {hours: formal.other_lookback_hours}));
   row('tradeoffs', t(plan.allow_tradeoffs ? 'tradeoffsAllowed' : 'tradeoffsDisabled'));
-  if (plan.handoff) row('handoffLabel', [plan.handoff.history_run_id, plan.handoff.source, plan.handoff.record_title].filter(Boolean).join(' · '));
+  if (plan.handoff) {
+    const reportProfile = plan.handoff.report_profile;
+    const profiles = reportProfile && reportProfile !== plan.profile
+      ? t('handoffProfiles', {report: reportProfile, active: plan.profile}) : '';
+    row('handoffLabel', [plan.handoff.history_run_id, plan.handoff.source,
+      plan.handoff.record_title, profiles].filter(Boolean).join(' · '));
+  }
   fragment.append(list, element('p', t('planConfirmation'), 'optimization-muted'));
   return fragment;
 }

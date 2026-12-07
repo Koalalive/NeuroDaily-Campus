@@ -528,9 +528,13 @@ def render_workspace_history(runs, *, campus: bool = False) -> str:
         status = escape(r["status"])
         if campus:
             reason = {"timeout": "超过运行时限", "worker_error": "检索进程失败", "expired": "超出补跑时限",
-                      "schedule_disabled": "排程已关闭", "evidence_missing": "历史证据待恢复"}.get(r.get("reason"))
+                      "schedule_disabled": "排程已关闭", "evidence_missing": "历史证据待恢复",
+                      "no_discovery_source": "缺少可用检索来源"}.get(r.get("reason"))
             mode = ("自动检索" if r["automatic"] else "手动检索") if "automatic" in r else ""
-            status = " · ".join(filter(None, (status, mode, reason)))
+            attempt = f'第 {r["attempt"]} 次' if r.get("automatic") and r.get("attempt") else ""
+            duration = r.get("duration_seconds")
+            elapsed = f"{duration:.1f} s" if duration is not None else ""
+            status = " · ".join(filter(None, (status, mode, attempt, elapsed, reason)))
         if not campus:
             actions += f" · <a href='#' class='del' data-id='{r['id']}'>delete</a>"
         rows.append(

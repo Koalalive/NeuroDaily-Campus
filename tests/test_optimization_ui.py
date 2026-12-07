@@ -46,7 +46,7 @@ class OptimizationWorkbenchTests(unittest.TestCase):
             self.assertIsNotNone(gate.select_one("#optimization-view-needed"))
             self.assertIsNotNone(gate.select_one("#optimization-reassess[disabled]"))
             self.assertIsNotNone(workbench.select_one("#optimization-handoff[hidden] #optimization-clear-handoff"))
-            script = page.select_one('script[src="/static/optimization/workbench.js?v=9"]')
+            script = page.select_one('script[src="/static/optimization/workbench.js?v=10"]')
             self.assertEqual(script["type"], "module")
             self.assertEqual(client.get(script["src"]).status_code, 200)
             bundle = client.get("/static/optimization/deep-chat.js")

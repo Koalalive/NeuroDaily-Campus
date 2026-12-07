@@ -9,6 +9,9 @@
   const label = labels[document.documentElement.lang] || labels.en;
   const route = '/api/history/' + host.dataset.runId + '/feedback';
   const reportRecords = `/api/history/${host.dataset.runId}/records`;
+  const diagnostics = host.dataset.diagnosticSources ? new Set(JSON.parse(host.dataset.diagnosticSources)) : null;
+  const archived = {zh:'归档未保存来源诊断', en:'Source diagnostics unavailable in this archive',
+    ru:'В архиве отсутствует диагностика источника'};
 
   function contextLink(field, value, text) {
     const link = document.createElement('a');
@@ -20,8 +23,16 @@
     return link;
   }
   for (const row of document.querySelectorAll('tr[data-agent-source]')) {
-    if (row.dataset.agentSource && row.dataset.agentSource.length <= 160) {
-      row.cells[0]?.append(contextLink('source', row.dataset.agentSource, label[4]));
+    const source = row.dataset.agentSource;
+    if (source && source.length <= 160) {
+      if (!diagnostics || diagnostics.has(source)) {
+        row.cells[0]?.append(contextLink('source', source, label[4]));
+      } else {
+        const note = document.createElement('small');
+        note.className = 'byline';
+        note.textContent = ' · ' + (archived[document.documentElement.lang] || archived.en);
+        row.cells[0]?.append(note);
+      }
     }
   }
   const controls = new Map();

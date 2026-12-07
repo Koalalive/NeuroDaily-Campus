@@ -249,6 +249,52 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status_code, 400)
             self.assertIn("Crossref", response.json()["error"])
 
+    async def test_rss_only_without_subscriptions_is_rejected_on_save_and_preview(self):
+        client = self.client()
+        await self.sign_in(client, "alice")
+        config = (await client.get("/api/config")).json()
+        config.update(policy_feeds=[], journals=[])
+        for selected in ("policy", "journal"):
+            for name, source in config["sources"].items():
+                source["enabled"] = name == selected
+            for route in ("/api/config", "/api/search/preview"):
+                response = await client.post(route, json=config)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn("RSS 订阅", response.json()["error"])
+
+    async def test_archived_other_profile_is_readable_in_workbench_without_switching_settings(self):
+        client, other = self.client(), self.client()
+        await self.sign_in(client, "alice")
+        await client.put("/api/settings", json={"preset": "critical-care", "scheduled": {"enabled": False}})
+        workspace, = self.root.glob("local-*")
+        output = workspace / "output"
+        filename = "neurodaily_campus_20261206T010000Z-1111111111111111.html"
+        (output / filename).write_text('<html lang="zh"><body><table><tr data-agent-source="pubmed">'
+                                       '<td>PubMed timeout</td></tr></table></body></html>')
+        record = {"kind": "paper", "ids": ["fixture:one"], "title": "Archived oncology article", "source": "pubmed"}
+        with account_output(output):
+            import_campus_report(filename, {"fingerprint": "fixture", "profile": "oncology",
+                "started_at": "2026-12-06T09:00:00", "finished_at": "2026-12-06T09:00:01",
+                "item_count": 1, "source_counts": {"pubmed": 1},
+                "snapshot": {"mode": "archive", "reconstructed": True, "records": [record], "sources": []}})
+        key = record_key(record)
+        handoff = (await client.get("/api/history/1/agent-context", params={"record": key})).json()
+        self.assertEqual(handoff["report_profile"], "oncology")
+        self.assertEqual(handoff["entry"]["title"], record["title"])
+        self.assertEqual((await client.get("/api/optimization?history_run_id=1")).status_code, 200)
+        plan = await client.post("/api/optimization/plan", json={
+            "text": "Read saved record", "history_run_id": 1, "record": key,
+        })
+        self.assertEqual(plan.status_code, 200)
+        self.assertEqual(plan.json()["profile"], "critical-care")
+        self.assertEqual(plan.json()["handoff"]["report_profile"], "oncology")
+        self.assertEqual((await client.get("/api/config")).json()["profile"], "critical-care")
+        report = await client.get("/reports/" + filename)
+        self.assertIn('data-diagnostic-sources="[]"', report.text)
+        self.assertEqual((await client.get("/api/history/1/agent-context", params={"source": "pubmed"})).status_code, 404)
+        await self.sign_in(other, "bob")
+        self.assertEqual((await other.get("/api/optimization?history_run_id=1")).status_code, 404)
+
     async def test_campus_geolocation_is_default_on_and_billing_settings_are_absent(self):
         client = self.client()
         await self.sign_in(client, "alice")
@@ -347,6 +393,81 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(due, now)
         self.assertEqual(next_slot(DailySettings(), previous, now.replace(hour=6)),
                          (now.replace(hour=8), now.date()))
+
+    async def test_yesterdays_queued_catchup_expires_before_worker_start(self):
+        current = datetime(2026, 12, 7, 5, 59, tzinfo=CAMPUS_TZ)
+        manual = asyncio.Event()
+        started = asyncio.Event()
+
+        async def worker(*_args, mode, **_options):
+            self.assertEqual(mode, "manual")
+            started.set()
+            await manual.wait()
+
+        with (patch("neurodaily.campus_schedule.campus_now", side_effect=lambda: current),
+              patch("neurodaily.campus_schedule.POLL_SECONDS", 0.01),
+              patch("neurodaily.campus.SEARCH_WORKERS", 1),
+              patch("neurodaily.campus._generate_report", side_effect=worker) as generate):
+            async with self.app.router.lifespan_context(self.app):
+                first, second = self.client(), self.client()
+                await self.sign_in(first, "alice")
+                await first.put("/api/settings", json={"scheduled": {"enabled": False}})
+                await first.post("/api/run")
+                await asyncio.wait_for(started.wait(), timeout=2)
+                first_scope, = self.root.glob("local-*")
+                await self.sign_in(second, "bob")
+                second_scope, = (path for path in self.root.glob("local-*") if path != first_scope)
+                last = DailyRun(day=(current - timedelta(days=1)).date(),
+                                filename="neurodaily_campus_20261206T010000Z-1111111111111111.html")
+                (second_scope / "scheduled-run.json").write_text(last.model_dump_json())
+                await second.put("/api/settings", json={"scheduled": {"enabled": True}})
+                for _ in range(60):
+                    if (await second.get("/api/reports")).json()["queued"]:
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    self.fail("Yesterday's search was not queued")
+                current = current.replace(hour=6, minute=1)
+                manual.set()
+                for _ in range(60):
+                    state = (await second.get("/api/reports")).json()
+                    if state["status"] == "failed":
+                        break
+                    await asyncio.sleep(0.01)
+                generate.assert_awaited_once()
+                self.assertEqual(state["search"]["reason"], "expired")
+                self.assertIn("超出补跑时限", (await second.get("/history")).text)
+
+    async def test_daily_retry_keeps_both_attempts_under_the_same_report(self):
+        current = datetime(2026, 12, 7, 8, 1, tzinfo=CAMPUS_TZ)
+        failed = asyncio.Event()
+        succeeded = asyncio.Event()
+        filenames = []
+
+        async def worker(workspace, _settings, _preset, filename, **_options):
+            filenames.append(filename)
+            if len(filenames) == 1:
+                failed.set()
+                raise TimeoutError
+            (workspace / "output" / filename).write_text("<html>Daily retry</html>")
+            succeeded.set()
+
+        with (patch("neurodaily.campus_schedule.campus_now", side_effect=lambda: current),
+              patch("neurodaily.campus_schedule.POLL_SECONDS", 0.01),
+              patch("neurodaily.campus._generate_report", side_effect=worker)):
+            async with self.app.router.lifespan_context(self.app):
+                owner = self.client()
+                await self.sign_in(owner, "alice")
+                await owner.put("/api/settings", json={"scheduled": {"enabled": True}})
+                await asyncio.wait_for(failed.wait(), timeout=2)
+                current += timedelta(minutes=6)
+                await asyncio.wait_for(succeeded.wait(), timeout=2)
+                self.assertEqual(filenames, [filenames[0]] * 2)
+                self.assertEqual((await owner.get("/api/reports")).json()["status"], "completed")
+                table = (await owner.get("/history")).text
+                self.assertIn("第 1 次", table)
+                self.assertIn("超过运行时限", table)
+                self.assertIn("第 2 次", table)
 
     async def test_manual_admission_survives_restart_with_same_task_and_window(self):
         started = asyncio.Event()

@@ -87,5 +87,10 @@ def clean_configuration(draft: dict) -> dict:
 
 
 def require_discovery_source(config: Config) -> None:
-    if not any(config.source_opts(name).get("enabled", True) is not False for name in registry_for(config)):
-        raise ValueError("请至少启用一个检索来源。Crossref 仅补充已检索论文的元数据。")
+    enabled = {name for name in registry_for(config) if config.source_opts(name).get("enabled", True) is not False}
+    subscriptions = {"policy": bool(config.policy_feeds), "journal": any(journal.rss for journal in config.journals)}
+    if any(subscriptions.get(name, True) for name in enabled):
+        return
+    if enabled & subscriptions.keys():
+        raise ValueError("当前检索来源没有配置 RSS 订阅。请添加订阅地址或启用其他检索来源。")
+    raise ValueError("请至少启用一个检索来源。Crossref 仅补充已检索论文的元数据。")

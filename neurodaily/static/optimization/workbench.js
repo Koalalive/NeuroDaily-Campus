@@ -1,5 +1,5 @@
-import {t} from './workbench-copy.js?v=6';
-import {categories, element, evidenceCategory, refreshRecordLabels, renderEvidence, renderPlan, renderReview, renderTrialDiagnostics} from './workbench-render.js?v=9';
+import {t} from './workbench-copy.js?v=7';
+import {categories, element, evidenceCategory, refreshRecordLabels, renderEvidence, renderPlan, renderReview, renderTrialDiagnostics} from './workbench-render.js?v=10';
 
 const api = '/api/optimization';
 const workbench = document.getElementById('optimization-workbench');
@@ -255,8 +255,12 @@ function setupWorkbench(root) {
     }
     get('handoff').hidden = !handoff;
     if (handoff) {
+      const reportProfile = handoff.report_profile;
+      const profiles = reportProfile && state?.profile && reportProfile !== state.profile
+        ? t('handoffProfiles', {report: reportProfile, active: state.profile}) : '';
       get('handoff-text').textContent = [t('handoffRun', {id: handoff.history_run_id}), handoff.source,
-        handoff.source_status && t(handoff.source_status), handoff.record_title, handoff.record_date].filter(Boolean).join(' · ');
+        handoff.source_status && t(handoff.source_status), handoff.record_title, handoff.record_date,
+        profiles].filter(Boolean).join(' · ');
     }
     const round = run?.stage === 'propose' ? (run.round || 0) + 1 : run?.round || 1;
     const activeStage = run?.status === 'running' && run.stage && run.stage !== run.status ? t(run.stage) : '';
