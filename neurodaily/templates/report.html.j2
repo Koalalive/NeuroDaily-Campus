@@ -20,10 +20,14 @@
   <span class="badge {{ badge_class }}">{{ it.kind_label }}</span>
   {% if "top-journal" in it.tags and it.source != "pubmed" and it.source != "arxiv" %}<span class="badge b-journal" data-no-i18n>★ {{ it.source }}</span>{% endif %}
   {% set m = it.extra.get('metrics') or {} %}
-  {% set journal_name = m.get('name') or it.extra.get('journal') %}
-  {% if journal_name and journal_name != it.source %}<span class="tag tj" data-no-i18n>{{ journal_name }}</span>{% endif %}
+  {% set pubmed = it.source == 'pubmed' %}
+  {% set journal_name = (it.extra.get('journal') if pubmed else m.get('name')) or m.get('name') or it.extra.get('journal') %}
+  {% if pubmed %}
+  {% set journal_copy = {'en': ('Journal', 'Unavailable'), 'ru': ('Журнал', 'Не указан')}.get(language, ('期刊', '来源未提供')) %}
+  <span class="tag tj" data-journal data-no-i18n>{{ journal_copy[0] }} · {{ journal_name or journal_copy[1] }}</span>
+  {% elif journal_name and journal_name != it.source %}<span class="tag tj" data-no-i18n>{{ journal_name }}</span>{% endif %}
   {{ journal_badges(m, {'en': 'CAS', 'ru': 'КАН'}.get(language, '中科院')) }}
-  <span class="tag t" data-no-i18n>{{ it.source }}</span>
+  <span class="tag t" data-no-i18n>{{ 'PubMed' if pubmed else it.source }}</span>
   {% if it.extra.get('search_match') == 'unknown' %}<span class="tag bad">待确认</span>{% endif %}
   {% if it.date_display %}<span class="tag t">{{ it.date_display }}</span>{% endif %}
   {% if it.doi %}<span class="tag t">doi:{{ it.doi }}</span>{% endif %}

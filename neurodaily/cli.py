@@ -193,6 +193,12 @@ def _run_once(args, *, demo: bool) -> int:
                 result.campus_publish_state = "partial" if partial else "final"
             live.update(phase="report")
             live.stage("report", "running")
+            if live.path and result.history_id:
+                from .campus_run_view import save_evidence
+
+                history.save_stage_seconds(result.history_id, timings)
+                if row := history.get_run(result.history_id):
+                    save_evidence(Path(out_path), row)
             path = _measure_stage(timings, "final_report", save_report, result, out_path, pending_delivery=True)
             live.stage("report", "completed", timings["final_report"])
             published = True

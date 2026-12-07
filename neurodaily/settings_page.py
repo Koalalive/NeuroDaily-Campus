@@ -11,7 +11,7 @@ def render_settings(*, campus: bool = False) -> str:
     if not campus:
         return SETTINGS_HTML.replace('data-campus-only', 'hidden')
     return (SETTINGS_HTML.replace('<body>', '<body data-campus="true">', 1)
-            .replace('</head>', '<script src="/campus-assets/task-status.js?v=1"></script></head>', 1)
+            .replace('</head>', '<script src="/campus-assets/task-status.js?v=2"></script></head>', 1)
             .replace('data-desktop-only', 'hidden').replace('data-campus-only', ''))
 
 
@@ -496,8 +496,10 @@ if(CAMPUS){
     try{
       const response=await fetch('/api/report-sharing',{method, cache:'no-store'});
       if(!response.ok) throw new Error();
-      updateShare(await response.json());
-      status.textContent=method==='POST'?'已生成邀请码。':method==='DELETE'?'邀请码已撤销。':'';
+      const data=await response.json();
+      updateShare(data);
+      status.textContent=method==='POST'?'已生成邀请码。':method==='DELETE'?'邀请码已撤销。':
+        data.legacy?'旧邀请码仍然有效。生成新邀请码后可复制链接，旧链接随即失效。':'';
     }catch(_){status.textContent='暂时无法更新日报共享，请重试。';}
     finally{create.disabled=revoke.disabled=false;}
   }
@@ -1370,7 +1372,11 @@ async function loadLaunchdStatus(){
     var r=await fetch('/api/launchd/status'); var s=await r.json();
     if(CAMPUS){
       desktopScheduler=true;
-      el('schedule_hint').textContent='按北京时间执行。保存后生效，关闭浏览器后仍由服务器运行。';
+      el('schedule_hint').textContent=({
+        zh:'按北京时间执行。首次保存时若已过今日计划时间，会立即补跑。关闭浏览器后仍会运行。',
+        en:'Times are in Beijing time. First save after today’s scheduled time triggers a catch-up. The schedule runs with the browser closed.',
+        ru:'Указано время Пекина. Первое сохранение после назначенного времени запускает пропущенный поиск. Браузер может быть закрыт.'
+      })[document.documentElement.lang.split('-')[0]];
       el('ldstat').textContent=window.ndCampusScheduleText(s);
       el('ldstat').className='pill'+(s.loaded?' on':'');
       var campusToggle=el('service-toggle');

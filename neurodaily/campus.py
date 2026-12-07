@@ -32,22 +32,23 @@ from starlette.concurrency import run_in_threadpool
 
 from . import api_billing, app_settings, campus_sandbox, campus_schedule, config_revisions, sjtu_model
 from .campus_accounts import Accounts, AuthenticationBusy, AuthGate, PASSWORD_MAX, PASSWORD_MIN, USERNAME
-from .campus_config import clean_configuration, workspace_config
+from .campus_config import clean_configuration, require_discovery_source, workspace_config
 from .campus_optimization import CampusOptimizer
 from .campus_queue import SearchQueue
 from .campus_run_view import (EVIDENCE_LIMIT, PROGRESS_LIMIT, close_base_report, evidence_path, ingest_evidence,
-                              progress_path, read_progress, report_state)
+                              progress_path, read_progress, recover_archive_evidence, report_profile, report_state)
 from .campus_schedule import DailyRun, DailySettings
 from .campus_sharing import ReportInvites, invite_digest
 from .config import Config, ConfigurationChanged, revision_for, windows_with_hours
 from .config_ops import _diff
 from .desktop_page import render_empty_dashboard, render_workspace
-from .history import render_workspace_history
+from .history import render_workspace_history, report_evidence_id
 from .optimization_api import router as optimization_router
 from .optimization_ui import render_agent
 from .presets import research_presets
 from .profile_exchange import export_profile, import_profile, restore_research_config
-from .report_feedback import router as feedback_router
+from .report_feedback import attach_controls, router as feedback_router
+from .report_security import protect_report
 from .run_page import render_run_page
 from .search import compile_search
 from .search_lint import lint_config
@@ -289,25 +290,31 @@ async def _generate_report(workspace: Path, settings: CampusSettings, preset: di
         if sandbox_target is None:
             await process.wait()
             return report_path.is_file()
-        revision = progress_revision = None
+        revision = progress_revision = evidence_revision = None
         while process.returncode is None:
             await asyncio.sleep(0.5)
-            revision = await run_in_threadpool(campus_sandbox.publish_report, report_path, sandbox_target, revision)
+            if not demo:
+                evidence_revision = await run_in_threadpool(
+                    campus_sandbox.publish_report, evidence_path(report_path), evidence_path(sandbox_target),
+                    evidence_revision, limit=EVIDENCE_LIMIT,
+                )
+            revision = await run_in_threadpool(campus_sandbox.publish_report, report_path, sandbox_target, revision,
+                                               interim_only=True)
             progress_revision = await run_in_threadpool(
                 campus_sandbox.publish_report, progress_path(report_path), progress_path(sandbox_target),
                 progress_revision, limit=PROGRESS_LIMIT,
             )
         await run_in_threadpool(campus_sandbox.publish_report, progress_path(report_path),
                                 progress_path(sandbox_target), progress_revision, limit=PROGRESS_LIMIT)
+        if not demo:
+            await run_in_threadpool(campus_sandbox.publish_report, evidence_path(report_path),
+                                    evidence_path(sandbox_target), evidence_revision, limit=EVIDENCE_LIMIT)
         return await run_in_threadpool(campus_sandbox.publish_report, report_path, sandbox_target, revision) is not None
 
     try:
         published = await asyncio.wait_for(wait_for_report(), timeout=600)
         if process.returncode != 0 or not published:
             raise RuntimeError("report process failed")
-        if sandbox_target and not demo:
-            await run_in_threadpool(campus_sandbox.publish_report, evidence_path(report_path),
-                                    evidence_path(sandbox_target), None, limit=EVIDENCE_LIMIT)
     finally:
         if process.returncode is None:
             try:
@@ -409,26 +416,44 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 "next_run": due.isoformat() if due else None, "due_now": bool(due and due <= current),
                 "last_run": ({**last.model_dump(mode="json"), "status": last.state} if last else None)}
 
-    def complete_job(workspace: Path, job: SearchJob, state: str, reason: str | None = None):
+    def complete_job(workspace: Path, job: SearchJob, state: str, reason: str | None = None,
+                     *, evidence_ready: bool | None = None):
         now = campus_schedule.campus_now()
         attempt = None
         if job.daily:
             daily_state = "failed" if reason else state
             attempt = job.daily.model_copy(update={"state": daily_state, "attempts": job.daily.attempts + 1,
                                                   "finished_at": now, "reason": reason})
-        persist_status(workspace, state, job=job, reason=reason, finished_at=now.isoformat())
-        queue_store.finish(workspace.name, job.filename, attempt)
+        outcome = {"filename": job.filename, "status": state, "reason": reason,
+                   "finished_at": now.isoformat(), "automatic": bool(job.daily), "evidence_ready": evidence_ready}
+        queue_store.finish(workspace.name, job.filename, attempt, outcome)
+        persist_status(workspace, state, job=job, reason=reason, finished_at=outcome["finished_at"],
+                       evidence_ready=evidence_ready)
         if attempt:
             last_runs[workspace] = attempt
+
+    def ensure_report_evidence(report: Path, job: SearchJob) -> bool:
+        profile = workspace_config(job.settings, presets[job.settings.preset]["config"])["profile"]
+        mode = "daily" if job.daily else "manual"
+        with account_output(report.parent):
+            return (ingest_evidence(report, profile, mode) or bool(report_evidence_id(report.name))
+                    or recover_archive_evidence(report, _report_time(job.filename), profile, mode))
 
     async def generate(workspace: Path, job: SearchJob):
         state = "failed"
         reason = None
+        evidence_ready = None
         report = workspace / "output" / job.filename
         try:
             config = presets[job.settings.preset]["config"]
             mode = "daily" if job.daily else "manual"
             overrides = {"hours": job.hours} if job.hours is not None else {}
+            if not job.demo:
+                try:
+                    require_discovery_source(Config.from_dict(workspace_config(job.settings, config)))
+                except ValueError:
+                    reason = "no_discovery_source"
+                    return
             if sandbox:
                 output = workspace / "output"
                 output.mkdir(exist_ok=True, mode=0o700)
@@ -436,19 +461,21 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                     await _generate_report(Path(work), job.settings, config, job.filename, demo=job.demo,
                                            sandbox_target=output / job.filename, mode=mode,
                                            broker=None if job.demo else broker_socket, **overrides)
-                if not job.demo:
-                    with account_output(output):
-                        effective = workspace_config(job.settings, config)
-                        await run_in_threadpool(ingest_evidence, output / job.filename, effective["profile"], mode)
             else:
                 await _generate_report(workspace, job.settings, config, job.filename, demo=job.demo, mode=mode, **overrides)
-            state = "partial" if report_state(report) == "partial" else "completed"
+            saved = report_state(report)
+            state = "partial" if saved == "partial" else "completed"
+            if not job.demo and (sandbox or saved in {"final", "partial"}):
+                evidence_ready = await run_in_threadpool(ensure_report_evidence, report, job)
+                if not evidence_ready:
+                    state, reason = "partial", "evidence_missing"
         except Exception as exc:
             reason = "timeout" if isinstance(exc, TimeoutError) else "worker_error"
             LOG.warning("Campus report failed (%s)", type(exc).__name__)
             saved = report_state(report)
             if saved == "final":
-                state, reason = "completed", None
+                evidence_ready = await run_in_threadpool(ensure_report_evidence, report, job)
+                state, reason = ("completed", None) if evidence_ready else ("partial", "evidence_missing")
             elif saved in {"base", "partial", "ended"}:
                 state = "partial"
                 try:
@@ -458,7 +485,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         finally:
             if not stopping:
                 try:
-                    complete_job(workspace, job, state, reason)
+                    complete_job(workspace, job, state, reason, evidence_ready=evidence_ready)
                 except sqlite3.Error:
                     LOG.exception("Could not record campus job completion")
             jobs.pop(workspace, None)
@@ -532,11 +559,10 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             report = workspace / "output" / filename
             saved = report_state(report)
             if saved in {"final", "partial"}:
-                if not job.demo:
-                    with account_output(report.parent):
-                        ingest_evidence(report, workspace_config(job.settings, presets[job.settings.preset]["config"])["profile"],
-                                        "daily" if job.daily else "manual")
-                complete_job(workspace, job, "completed" if saved == "final" else "partial")
+                indexed = job.demo or ensure_report_evidence(report, job)
+                state = "completed" if saved == "final" and indexed else "partial"
+                complete_job(workspace, job, state, None if indexed else "evidence_missing",
+                             evidence_ready=None if job.demo else indexed)
             elif job.daily and (
                 not schedule_status(workspace)["enabled"] or not campus_schedule.can_catch_up(job.daily.day, current)
             ):
@@ -585,6 +611,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     app.mount("/campus-assets", StaticFiles(directory=CAMPUS_ASSETS), name="campus-assets")
     app.mount("/static/optimization", StaticFiles(directory=CAMPUS_ASSETS.parent / "optimization"),
               name="optimization_assets")
+    app.mount("/static/report", StaticFiles(directory=CAMPUS_ASSETS.parent / "report"), name="report_assets")
     app.add_middleware(RequestPolicy, allowed_hosts={parsed.hostname}, public_origin=origin, rate_limits={})
 
     @app.middleware("http")
@@ -639,7 +666,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             optimization_updated.set()
 
     app.include_router(optimization_router(dependency=workspace_optimizer))
-    app.include_router(feedback_router(dependency=workspace_optimizer, match_embedded_id=False))
+    app.include_router(feedback_router(dependency=workspace_optimizer, match_embedded_id=False, expected_origin=origin))
 
     @app.get("/", response_class=HTMLResponse)
     @app.get("/desktop", response_class=HTMLResponse)
@@ -689,13 +716,21 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         workspace = workspace_for(request)
         if workspace is None:
             return RedirectResponse("/", status_code=303)
+        names = set(_report_names(workspace))
         rows = []
-        for index, name in enumerate(_report_names(workspace), 1):
+        results = {value["filename"]: value for value in await run_in_threadpool(queue_store.history, workspace.name)}
+        for name in (names | results.keys()):
             progress = read_progress(workspace / "output" / name)
-            rows.append({"id": index, "report_path": name, "status": "report_ready",
-                         "item_count": progress.get("item_count", "—"), "finished_at": _report_time(name).isoformat(),
+            saved = results.get(name, {})
+            rows.append({**saved, "report_path": name if name in names else "",
+                         "status": saved.get("status", "report_ready"),
+                         "item_count": progress.get("item_count", "—"),
+                         "finished_at": saved.get("finished_at") or _report_time(name).isoformat(),
                          "source_counts": {source: row["count"] for source, row in progress.get("sources", {}).items()
                                            if "count" in row}})
+        rows.sort(key=lambda row: row["finished_at"], reverse=True)
+        for index, row in enumerate(rows, 1):
+            row["id"] = index
         return _workspace_page(render_workspace_history(rows, campus=True),
                                _language(workspace), framed=True)
 
@@ -1082,11 +1117,15 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         running, queued = active is not None, waiting is not None
         status = result.get("status")
         if not (running or queued) and status in {"running", "queued"}:
-            status = "interrupted"
+            outcome = queue_store.outcome(workspace.name, result.get("filename", ""))
+            if outcome:
+                result.update(outcome)
+            status = result["status"] if outcome else "interrupted"
         active_job = active[0] if active else waiting
+        automatic = bool(active_job.daily) if active_job else result.get("automatic", False)
         response = {"running": running, "queued": queued, "status": status, "reports": names,
                     "configured": (workspace / "settings.json").is_file(),
-                    "automatic": bool(active_job and active_job.daily),
+                    "automatic": automatic,
                     "run_report": active_job.filename if active_job and active_job.filename in names else None,
                     "schedule": schedule_status(workspace)}
         if queued:
@@ -1097,9 +1136,9 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             response["search"] = {**progress, "id": filename, "status": status,
                                   "phase": progress.get("phase", "search"), "started_at": result.get("started_at"),
                                   "finished_at": result.get("finished_at"), "queue_position": response.get("queue_position"),
-                                  "automatic": bool(active_job and active_job.daily),
+                                  "automatic": automatic,
                                   "report_ready": filename in names, "report_url": "/reports/" + filename,
-                                  "reason": result.get("reason")}
+                                  "reason": result.get("reason"), "evidence_ready": result.get("evidence_ready")}
         if model_queue:
             response["model_queue"] = await run_in_threadpool(model_queue.status)
         return response
@@ -1114,6 +1153,11 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             raise HTTPException(429, "当前检索较多，请稍后再试")
         if not run.demo and not (workspace / "settings.json").is_file():
             raise HTTPException(409, "请先保存个人检索设置")
+        if not run.demo:
+            try:
+                require_discovery_source(Config.from_dict(get_config(workspace)))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
         filename = _report_filename(campus_schedule.campus_now(), demo=run.demo)
         try:
             state = enqueue(workspace, SearchJob(settings=_settings(workspace), filename=filename, demo=run.demo, hours=hours))
@@ -1121,11 +1165,26 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             raise HTTPException(503, "检索队列暂时无法保存，请稍后重试") from None
         return {"status": state, "task_id": filename}
 
-    def private_report(filename: str, workspace: Path, *, framed: bool):
+    def private_report(filename: str, workspace: Path, *, framed: bool, owner: bool = False):
         path = workspace / "output" / filename
         if (not REPORT_NAME.fullmatch(filename) or path.parent.is_symlink()
                 or path.is_symlink() or not path.is_file()):
             raise HTTPException(404, "未找到日报")
+        if owner and not filename.endswith("-demo.html"):
+            with account_output(path.parent):
+                if run_id := report_evidence_id(filename):
+                    html = path.read_text(encoding="utf-8")
+                    html, feedback = attach_controls(html, path, None, campus_run_id=run_id)
+                    if feedback:
+                        html, headers = protect_report(html, _language(workspace), feedback=True)
+                        policy = headers["Content-Security-Policy"]
+                        headers["Content-Security-Policy"] = "sandbox allow-scripts allow-same-origin allow-popups " \
+                            "allow-popups-to-escape-sandbox; " + policy.replace("img-src 'self' data: https:", "img-src data:")
+                        if not framed:
+                            headers["Content-Security-Policy"] = headers["Content-Security-Policy"].replace(
+                                "frame-ancestors 'self'", "frame-ancestors 'none'")
+                        headers["X-Frame-Options"] = "SAMEORIGIN" if framed else "DENY"
+                        return HTMLResponse(html, headers=headers)
         return FileResponse(path, media_type="text/html", headers={
             "Content-Security-Policy": "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; "
                                        "default-src 'none'; script-src 'unsafe-inline'; "
@@ -1136,14 +1195,15 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
 
     @app.get("/api/report-sharing")
     def share_status(workspace: Path = Depends(require_workspace)):
-        return {"active": invites.active(workspace.name)}
+        current = invites.current(workspace.name)
+        if not current:
+            return {"active": False}
+        code, profile = current
+        return share_details(code, profile) if code else {"active": True, "legacy": True}
 
-    @app.post("/api/report-sharing", status_code=201)
-    def share_create(workspace: Path = Depends(require_workspace)):
-        profile = get_config(workspace)["profile"]
+    def share_details(code: str, profile: str | None):
         subject = next((preset["label"] for preset in presets.values() if preset["config"]["profile"] == profile),
-                       profile)
-        code = invites.rotate(workspace.name)
+                       profile or "研究动态")
         link = f"{origin}/share#invite={code}"
         message = (f"点击链接即可在校园网查看「{subject}」科研日报。\n"
                    f"{link}\n\n"
@@ -1152,18 +1212,27 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                    f"项目主页：{PROJECT_HOME}")
         return {"active": True, "code": code, "url": link, "message": message}
 
+    @app.post("/api/report-sharing", status_code=201)
+    def share_create(workspace: Path = Depends(require_workspace)):
+        latest = next((name for name in _report_names(workspace) if can_share(name, workspace)), None)
+        profile = (report_profile(workspace / "output" / latest) if latest else None) or get_config(workspace)["profile"]
+        return share_details(invites.rotate(workspace.name, profile), profile)
+
     @app.delete("/api/report-sharing")
     def share_revoke(workspace: Path = Depends(require_workspace)):
         invites.revoke(workspace.name)
         return {"active": False}
 
-    def shared_workspace(request: Request) -> Path | None:
+    def shared_workspace(request: Request) -> tuple[Path, str | None] | None:
         digest = share_sessions.read(request.cookies.get(share_cookie, ""))
-        key = invites.lookup(digest) if digest else None
-        if not key or not WORKSPACE_NAME.fullmatch(key):
+        invitation = invites.lookup(digest) if digest else None
+        if not invitation:
+            return None
+        key, profile = invitation
+        if not WORKSPACE_NAME.fullmatch(key):
             return None
         path = data_dir / key
-        return path if path.is_dir() and not path.is_symlink() else None
+        return (path, profile) if path.is_dir() and not path.is_symlink() else None
 
     def share_page(*, error="", files=None, status=200):
         headers = {"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -1185,15 +1254,16 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             values = {}
             code = ""
         digest = invite_digest(code)
-        owner = await run_in_threadpool(invites.lookup, digest) if digest else None
-        if not owner:
+        invitation = await run_in_threadpool(invites.lookup, digest) if digest else None
+        if not invitation:
             return share_page(error="邀请码不正确，或已被撤销。", status=403)
+        owner, profile = invitation
         share_sessions.read(request.cookies.get(share_cookie, ""), consume=True)
         destination = "/share/reports"
         if values.get("latest") == ["1"] and WORKSPACE_NAME.fullmatch(owner):
             workspace = data_dir / owner
             if workspace.is_dir() and not workspace.is_symlink():
-                latest = next((name for name in _report_names(workspace) if can_share(name, workspace)), None)
+                latest = next((name for name in _report_names(workspace) if can_share(name, workspace, profile)), None)
                 if latest:
                     destination += "/" + latest
         response = RedirectResponse(destination, status_code=303)
@@ -1208,32 +1278,35 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         response.delete_cookie(share_cookie, secure=https, httponly=True, samesite="lax")
         return response
 
-    def can_share(filename: str, workspace: Path) -> bool:
+    def can_share(filename: str, workspace: Path, profile: str | None = None) -> bool:
         if not REPORT_NAME.fullmatch(filename) or filename.endswith("-demo.html"):
             return False
         if (active := jobs.get(workspace)) and active[0].filename == filename:
             return False
-        return report_state(workspace / "output" / filename) in {"final", "legacy"}
+        path = workspace / "output" / filename
+        return (report_state(path) in {"final", "legacy"}
+                and (not profile or report_profile(path) in {None, profile}))
 
     @app.get("/share/reports", response_class=HTMLResponse)
     async def share_reports(request: Request):
-        workspace = await run_in_threadpool(shared_workspace, request)
-        if workspace is None:
+        invitation = await run_in_threadpool(shared_workspace, request)
+        if invitation is None:
             return RedirectResponse("/share", status_code=303)
+        workspace, profile = invitation
         files = [{"filename": name, "time": _report_time(name).strftime("%Y-%m-%d %H:%M")}
-                 for name in _report_names(workspace) if can_share(name, workspace)]
+                 for name in _report_names(workspace) if can_share(name, workspace, profile)]
         return share_page(files=files)
 
     @app.get("/share/reports/{filename}")
     async def share_report(filename: str, request: Request):
-        workspace = await run_in_threadpool(shared_workspace, request)
-        if workspace is None or not can_share(filename, workspace):
+        invitation = await run_in_threadpool(shared_workspace, request)
+        if invitation is None or not can_share(filename, *invitation):
             raise HTTPException(404, "未找到共享日报")
-        return private_report(filename, workspace, framed=False)
+        return private_report(filename, invitation[0], framed=False)
 
     @app.get("/reports/{filename}")
     async def report(filename: str, ui: bool = False, workspace: Path = Depends(require_workspace)):
-        return private_report(filename, workspace, framed=ui)
+        return await run_in_threadpool(private_report, filename, workspace, framed=ui, owner=True)
 
     @app.get("/report/latest", response_class=HTMLResponse)
     async def report_latest(request: Request, ui: bool = False):
@@ -1241,7 +1314,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         if workspace is None:
             return RedirectResponse("/", status_code=303)
         if names := _report_names(workspace):
-            return private_report(names[0], workspace, framed=ui)
+            return await run_in_threadpool(private_report, names[0], workspace, framed=ui, owner=True)
         return _workspace_page(render_empty_dashboard(), _language(workspace), framed=True)
 
     return app

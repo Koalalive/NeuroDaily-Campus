@@ -106,6 +106,7 @@ class LiteratureSourceTests(unittest.TestCase):
         self.assertIn("2023/01/01[dp]:2024/12/31[dp]", query)
         self.assertEqual(result.date, "2024-11-30")
         self.assertEqual(result.title, "Working memory task")
+        self.assertEqual(result.extra["journal"], "Example Journal")
         self.assertEqual(result.doi, "10.1234/identifier")
         self.assertNotIn("end-of-abstract", result.summary)
         self.assertIn("end-of-abstract", result.extra["abstract"])
@@ -114,6 +115,21 @@ class LiteratureSourceTests(unittest.TestCase):
         self.assertEqual(result.extra["mesh_terms"], ["Memory"])
         self.assertEqual(stats.as_dict(1)["candidate_count"], 15)
         self.assertTrue(stats.as_dict(1)["truncated"])
+
+    def test_pubmed_citation_journal_fallback_is_explicitly_labelled_in_report(self):
+        from xml.etree import ElementTree
+        from neurodaily.digest import DigestResult
+        from neurodaily.render import render_html
+
+        article = ElementTree.fromstring("""<PubmedArticle><MedlineCitation><PMID>123</PMID>
+            <Article><ArticleTitle>Fixture research paper</ArticleTitle></Article>
+            <MedlineJournalInfo><MedlineTA>Fixture J</MedlineTA></MedlineJournalInfo>
+            </MedlineCitation></PubmedArticle>""")
+        item = pubmed._parse_article(article)
+        self.assertEqual(item.extra["journal"], "Fixture J")
+        report = render_html(DigestResult([item], {"papers":[item]}, [], ""))
+        self.assertIn("期刊 · Fixture J", report)
+        self.assertIn(">PubMed</span>", report)
 
     def test_arxiv_legacy_pushes_keywords_and_categories_in_one_query(self):
         config = DEFAULT_CONFIG()

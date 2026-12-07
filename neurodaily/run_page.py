@@ -3,7 +3,7 @@
 def render_run_page(*, campus: bool = False) -> str:
     if campus:
         return (RUN_HTML.replace('<body>', '<body data-campus="true">', 1)
-                .replace('</head>', '<script src="/campus-assets/task-status.js?v=1"></script></head>', 1))
+                .replace('</head>', '<script src="/campus-assets/task-status.js?v=2"></script></head>', 1))
     return RUN_HTML
 
 
@@ -171,7 +171,8 @@ button:hover{border-color:var(--accent);color:var(--accent)}
     if(run.status==='completed'){
       set(Number.isInteger(run.item_count)?'检索完成 · '+run.item_count+' 条结果':'检索完成',true);
     }else if(run.status==='failed'||run.status==='partial'){
-      var failure=({timeout:'超过运行时限',worker_error:'检索进程失败',expired:'超出补跑时限',schedule_disabled:'排程已关闭或暂停'})[run.reason];
+      var failure=({timeout:'超过运行时限',worker_error:'检索进程失败',expired:'超出补跑时限',schedule_disabled:'排程已关闭或暂停',
+        evidence_missing:'日报可读，历史证据待恢复。',no_discovery_source:'请至少启用一个检索来源。'})[run.reason];
       set(failure||run.error||(run.status==='partial'?'日报可读，部分增强结果未生成。':'检索失败'),false);
     }else if(run.report_ready) set('日报已生成，可先查看已检索条目。',true);
     else set(label);

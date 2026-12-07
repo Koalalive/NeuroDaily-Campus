@@ -43,7 +43,7 @@ def report_command(args: list[str], workspace: Path, broker: str | None) -> list
 
 
 def publish_report(source: Path, target: Path, previous: tuple | None,
-                   *, limit: int = _MAX_REPORT_SIZE) -> tuple | None:
+                   *, limit: int = _MAX_REPORT_SIZE, interim_only: bool = False) -> tuple | None:
     """Copy a worker's atomically published report without following worker-controlled links."""
     try:
         directory = os.open(source.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -59,6 +59,11 @@ def publish_report(source: Path, target: Path, previous: tuple | None,
         os.close(descriptor)
         return previous
     with os.fdopen(descriptor, "rb") as source_file:
+        if interim_only:
+            header = source_file.read(2048)
+            if b'data-campus-state="base"' not in header:
+                return previous
+            source_file.seek(0)
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as destination:
             temporary = Path(destination.name)
             try:

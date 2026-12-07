@@ -11,8 +11,12 @@ from unittest.mock import patch
 import httpx
 
 from neurodaily.campus import SESSION_COOKIE, TUNNEL_SESSION_COOKIE, create_campus_app
+from neurodaily.campus_run_view import recover_archive_evidence, save_evidence
 from neurodaily.campus_sandbox import publish_report
 from neurodaily.campus_schedule import CAMPUS_TZ, DailyRun, DailySettings, next_run, next_slot
+from neurodaily.history import get_run, import_campus_report
+from neurodaily.report_feedback import record_key
+from neurodaily.workspace_state import account_output
 
 
 ORIGIN = "http://127.0.0.1:18041"
@@ -21,6 +25,25 @@ PASSWORD = "sample test password 402"
 
 @unittest.skipUnless(hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"), "needs POSIX file flags")
 class SandboxReportTests(unittest.TestCase):
+    def test_archive_recovery_preserves_saved_vote_keys_and_marks_reconstructed_evidence(self):
+        from neurodaily.demo import build_result
+        from neurodaily.render import render_html
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = build_result()
+            result.config_profile = "neuro"
+            result.history_id = 99
+            report = root / "neurodaily_campus_20261206T010000Z-1111111111111111.html"
+            report.write_text(render_html(result))
+            with account_output(root):
+                self.assertTrue(recover_archive_evidence(report, datetime.now(CAMPUS_TZ)))
+                indexed = get_run(1)["snapshot"]
+            self.assertTrue(indexed["reconstructed"])
+            self.assertEqual(indexed["mode"], "archive")
+            self.assertEqual(len(indexed["records"]), len(result.items))
+            self.assertTrue(all(len(row["archive_feedback_key"]) == 64 for row in indexed["records"]))
+
     def test_publish_report_accepts_revisions_and_ignores_worker_links(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -143,13 +166,15 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         bob_path, = (path for path in self.root.glob("local-*/settings.json") if path != alice_path)
         alice_name = "neurodaily_campus_20261206T010000Z-1111111111111111.html"
         bob_name = "neurodaily_campus_20261206T010000Z-2222222222222222.html"
-        (alice_path.parent / "output" / alice_name).write_text("<html>Alice's report</html>")
+        (alice_path.parent / "output" / alice_name).write_text(
+            '<html><meta name="nd-report-profile" content="oncology">Alice\'s report</html>')
         (bob_path.parent / "output" / bob_name).write_text("<html>Bob's report</html>")
         (alice_path.parent / "output" / alice_name.replace(".html", "-demo.html")).write_text("demo")
 
         generated = await alice.post("/api/report-sharing")
         self.assertEqual(generated.status_code, 201)
         code = generated.json()["code"]
+        self.assertEqual((await alice.get("/api/report-sharing")).json(), generated.json())
         self.assertEqual(generated.json()["url"], ORIGIN + "/share#invite=" + code)
         self.assertIn("「肿瘤学」科研日报", generated.json()["message"])
         self.assertIn("https://github.com/Koalalive/NeuroDaily-Campus", generated.json()["message"])
@@ -166,6 +191,8 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         opened = await guest.post("/share/open", data={"code": code, "latest": "1"})
         self.assertEqual(opened.headers["location"], "/share/reports/" + alice_name)
         self.assertEqual((await guest.get("/share/reports/" + bob_name)).status_code, 404)
+        await alice.put("/api/settings", json={"preset": "critical-care", "scheduled": {"enabled": False}})
+        self.assertIn("「肿瘤学」", (await alice.get("/api/report-sharing")).json()["message"])
         self.assertEqual((await guest.get("/api/config")).status_code, 401)
         self.assertEqual((await guest.get("/api/optimization")).status_code, 401)
         self.assertEqual((await guest.post("/api/run")).status_code, 401)
@@ -174,6 +201,53 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await alice.delete("/api/report-sharing")).status_code, 200)
         self.assertEqual((await guest.get("/share/reports/" + alice_name)).status_code, 404)
         self.assertEqual((await guest.post("/share/open", data={"code": code})).status_code, 403)
+
+    async def test_owner_feedback_uses_account_report_id_and_works_through_https_proxy(self):
+        origin = "https://campus.example.test"
+        live = create_campus_app(self.root, origin, local_auth=True)
+
+        async def front_proxy(scope, receive, send):
+            await live({**scope, "scheme": "http"}, receive, send)
+
+        owner = self.client(origin=origin, app=front_proxy)
+        await self.sign_in(owner, "alice")
+        workspace, = self.root.glob("local-*")
+        output = workspace / "output"
+        output.mkdir(exist_ok=True)
+        name = "neurodaily_campus_20261206T010000Z-1111111111111111.html"
+        (output / name).write_text('<html lang="zh"><head><meta name="nd-report-run-id" content="99"></head>'
+                                   '<body><script>window.untrusted=true</script></body></html>')
+        record = {"kind": "paper", "ids": ["fixture:one"], "title": "Evidence", "source": "pubmed"}
+        profile = (await owner.get("/api/config")).json()["profile"]
+        with account_output(output):
+            import_campus_report(name, {"fingerprint": "fixture", "profile": profile,
+                "started_at": "2026-12-06T09:00:00", "finished_at": "2026-12-06T09:00:01",
+                "item_count": 1, "source_counts": {"pubmed": 1},
+                "snapshot": {"mode": "manual", "records": [record], "sources": []}})
+        response = await owner.get("/reports/" + name)
+        self.assertIn('id="nd-report-feedback" data-run-id="1"', response.text)
+        self.assertNotIn("window.untrusted", response.text)
+        self.assertIn("nonce-", response.headers["content-security-policy"])
+        key = record_key(record)
+        vote = {"record_key": key, "relevant": True}
+        self.assertEqual((await owner.post("/api/history/1/feedback", json=vote)).status_code, 200)
+        self.assertTrue((await owner.get("/api/history/1/feedback")).json()["feedback"][key])
+        anon = self.client(origin=origin, app=front_proxy)
+        self.assertEqual((await anon.post("/api/history/1/feedback", json=vote)).status_code, 401)
+        code = (await owner.post("/api/report-sharing")).json()["code"]
+        await anon.post("/share/open", data={"code": code})
+        self.assertNotIn('id="nd-report-feedback"', (await anon.get("/share/reports/" + name)).text)
+
+    async def test_crossref_alone_is_rejected_as_not_a_discovery_source(self):
+        client = self.client()
+        await self.sign_in(client, "alice")
+        config = (await client.get("/api/config")).json()
+        for name, source in config["sources"].items():
+            source["enabled"] = name == "crossref"
+        for route in ("/api/config", "/api/search/preview"):
+            response = await client.post(route, json=config)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("Crossref", response.json()["error"])
 
     async def test_campus_geolocation_is_default_on_and_billing_settings_are_absent(self):
         client = self.client()
@@ -237,6 +311,7 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(ran.wait(), timeout=4)
                 result = (await alice.get("/api/reports")).json()
                 self.assertEqual(result["status"], "completed")
+                self.assertTrue(result["search"]["automatic"])
                 self.assertEqual(result["schedule"]["last_run"]["status"], "completed")
                 self.assertEqual(len(result["reports"]), 1)
                 self.assertEqual((await bob.get("/api/reports")).json()["reports"], [])
@@ -285,6 +360,9 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Future()
             output = workspace / "output"
             (output / filename).write_text('<html data-campus-state="final"></html>')
+            save_evidence(output / filename, {"fingerprint": "fixture", "profile": "neuro",
+                "started_at": "2026-12-06T09:00:00", "finished_at": "2026-12-06T09:00:01",
+                "item_count": 0, "source_counts": {}, "snapshot": {"mode": "manual", "records": [], "sources": []}})
             rerun.set()
 
         with patch("neurodaily.campus._generate_report", side_effect=generate):
@@ -326,6 +404,8 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
         self.assertEqual(result["search"]["reason"], "timeout")
         self.assertTrue(result["search"]["report_ready"])
+        history = (await client.get("/history")).text
+        self.assertIn("超过运行时限", history)
         content = (await client.get("/reports/" + admitted.json()["task_id"])).text
         self.assertIn('data-campus-state="ended"', content)
         self.assertIn("Base records", content)

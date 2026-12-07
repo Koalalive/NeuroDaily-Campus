@@ -8,6 +8,7 @@ from .presets import research_presets
 from .profile_exchange import export_profile
 from .schema import validate
 from .security import validate_http_url
+from .sources import registry_for
 
 
 @lru_cache(maxsize=1)
@@ -61,6 +62,7 @@ def clean_configuration(draft: dict) -> dict:
             baseline["feed_kinds"] = {url: kinds[url] for url in clean["policy_feeds"] if url in kinds}
         clean_sources[name] = baseline
     clean["sources"] = clean_sources
+    require_discovery_source(Config.from_dict(clean))
     for url in draft.get("policy_feeds", []):
         validate_http_url(url, allow_private=False, resolve=False)
     for journal in draft.get("journals", []):
@@ -82,3 +84,8 @@ def clean_configuration(draft: dict) -> dict:
     clean["scheduled"] = {"on_this_day": {"enabled": on_this_day.get("enabled", True),
                                          "lang": on_this_day.get("lang", "zh"), "notify": False}}
     return clean
+
+
+def require_discovery_source(config: Config) -> None:
+    if not any(config.source_opts(name).get("enabled", True) is not False for name in registry_for(config)):
+        raise ValueError("请至少启用一个检索来源。Crossref 仅补充已检索论文的元数据。")

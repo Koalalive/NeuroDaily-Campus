@@ -391,6 +391,16 @@ def get_run(run_id: int, *, include_snapshot: bool = True) -> dict | None:
     return d
 
 
+def report_evidence_id(filename: str) -> int | None:
+    if not os.path.isfile(db_path()):
+        return None
+    init_db()
+    with _LOCK, closing(_connect()) as conn:
+        row = conn.execute("SELECT id FROM search_history WHERE report_path=? AND snapshot IS NOT NULL "
+                           "AND status='completed' ORDER BY id DESC LIMIT 1", (filename,)).fetchone()
+    return row[0] if row else None
+
+
 def set_report_path(run_id: int, report_path: str, *, revision: int = 0, enriching: bool = False) -> None:
     init_db()
     with _LOCK, closing(_connect()) as conn, conn:
@@ -512,13 +522,21 @@ def render_workspace_history(runs, *, campus: bool = False) -> str:
         src_summary = ", ".join(f"{escape(k)}:{v}" for k, v in
                                 sorted(r.get("source_counts", {}).items()))
         detail = ("/reports/" + quote(r["report_path"], safe="")) if campus else f"/history/{r['id']}"
-        actions = f"<a href='{detail}'>view</a>"
+        available = not campus or bool(r["report_path"])
+        actions = f"<a href='{detail}'>view</a>" if available else "—"
+        identifier = f"<a href='{detail}'>#{r['id']}</a>" if available else f"#{r['id']}"
+        status = escape(r["status"])
+        if campus:
+            reason = {"timeout": "超过运行时限", "worker_error": "检索进程失败", "expired": "超出补跑时限",
+                      "schedule_disabled": "排程已关闭", "evidence_missing": "历史证据待恢复"}.get(r.get("reason"))
+            mode = ("自动检索" if r["automatic"] else "手动检索") if "automatic" in r else ""
+            status = " · ".join(filter(None, (status, mode, reason)))
         if not campus:
             actions += f" · <a href='#' class='del' data-id='{r['id']}'>delete</a>"
         rows.append(
-            f"<tr data-id='{r['id']}'><td><a href='{detail}'>#{r['id']}</a></td>"
+            f"<tr data-id='{r['id']}'><td>{identifier}</td>"
             f"<td>{(r.get('finished_at') or r.get('started_at') or '')[:19].replace('T',' ')}</td>"
-            f"<td><span class='{status_cls}'>{r.get('status')}</span></td>"
+            f"<td><span class='{status_cls}'>{status}</span></td>"
             f"<td>{escape(str(r.get('item_count')))}</td>"
             f"<td class='hist-src'>{src_summary}</td>"
             f"<td>{actions}</td></tr>")

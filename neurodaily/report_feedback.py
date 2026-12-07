@@ -25,6 +25,8 @@ def report_run_id(html: str) -> int | None:
 
 
 def record_key(record: dict) -> str:
+    if isinstance(key := record.get("archive_feedback_key"), str) and re.fullmatch(r"[0-9a-f]{64}", key):
+        return key
     kind = record.get("kind", "")
     aliases = sorted(_aliases(record))
     if not aliases or kind not in _KINDS:
@@ -46,14 +48,14 @@ def _aliases(record: dict) -> list[str]:
                               and all(ord(char) >= 32 for char in alias)))[:12]
 
 
-def _formal_report(run_id: int, profile: str) -> dict | None:
+def _formal_report(run_id: int, profile: str | None) -> dict | None:
     if not 0 < run_id <= 2**63 - 1:
         return None
     row = history.get_run(run_id)
-    if not row or row["profile"] != profile or not row.get("report_path"):
+    if not row or (profile is not None and row["profile"] != profile) or not row.get("report_path"):
         return None
     snapshot = row.get("snapshot") or {}
-    if snapshot.get("mode") not in {"manual", "daily"} or not isinstance(snapshot.get("records"), list):
+    if snapshot.get("mode") not in {"manual", "daily", "archive"} or not isinstance(snapshot.get("records"), list):
         return None
     task = row.get("task")
     if (task and not task.get("report_ready")) or (not task and row["status"] != "completed"):
@@ -61,9 +63,10 @@ def _formal_report(run_id: int, profile: str) -> dict | None:
     return row
 
 
-def attach_controls(html: str, path: Path, profile: str, *, compact=None) -> tuple[str, bool]:
+def attach_controls(html: str, path: Path, profile: str | None, *, compact=None,
+                    campus_run_id: int | None = None) -> tuple[str, bool]:
     """Add local application code only when the file matches formal history."""
-    run_id = report_run_id(html)
+    run_id = campus_run_id if campus_run_id is not None else report_run_id(html)
     if run_id is None or not (row := _formal_report(run_id, profile)):
         return html, False
     task_path = (row.get("task") or {}).get("report_file")
@@ -133,7 +136,7 @@ def _record_date(record: dict) -> str | None:
     return max(candidates, default=None)
 
 
-def router(optimizer=None, *, dependency=None, match_embedded_id=True):
+def router(optimizer=None, *, dependency=None, match_embedded_id=True, expected_origin=None):
     if dependency is None:
         def local_optimizer():
             return optimizer
@@ -144,9 +147,13 @@ def router(optimizer=None, *, dependency=None, match_embedded_id=True):
     def unavailable():
         return JSONResponse({"error": "Report evidence not found"}, status_code=404)
 
+    def report_for(run_id, engine):
+        profile = engine.current()[1].profile if match_embedded_id else None
+        return _formal_report(run_id, profile)
+
     def saved_report(run_id, engine):
         _, config = engine.current()
-        row = _formal_report(run_id, config.profile)
+        row = report_for(run_id, engine)
         if row is None:
             return None
         name = row["report_path"]
@@ -197,21 +204,21 @@ def router(optimizer=None, *, dependency=None, match_embedded_id=True):
 
     @api.get("/{run_id}/feedback")
     def report_feedback(run_id: int, engine=Depends(dependency)):
-        scope, config = engine.current()
-        if not _formal_report(run_id, config.profile):
+        if not (row := report_for(run_id, engine)):
             return unavailable()
+        scope = engine.scope_for(row["profile"])
         return JSONResponse({"feedback": engine.store.report_feedback(scope, run_id)},
                             headers={"Cache-Control": "no-store"})
 
     @api.post("/{run_id}/feedback")
     def vote(run_id: int, payload: Vote, request: Request, engine=Depends(dependency)):
         origin = request.headers.get("origin")
-        if origin and origin != f"{request.url.scheme}://{request.url.netloc}":
+        if origin and origin != (expected_origin or f"{request.url.scheme}://{request.url.netloc}"):
             return JSONResponse({"error": "Cross-origin feedback is blocked"}, status_code=403)
-        scope, config = engine.current()
-        row = _formal_report(run_id, config.profile)
+        row = report_for(run_id, engine)
         if not row:
             return unavailable()
+        scope = engine.scope_for(row["profile"])
         record = next((item for item in row["snapshot"]["records"]
                        if record_key(item) == payload.record_key), None)
         if record is None:

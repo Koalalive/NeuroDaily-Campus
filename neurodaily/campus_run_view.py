@@ -1,9 +1,14 @@
 """Small, per-report progress documents shared with the campus UI."""
 
+from collections import Counter
+from datetime import datetime
+from functools import lru_cache
+from html import unescape
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 from tempfile import NamedTemporaryFile
 
 
@@ -12,6 +17,11 @@ EVIDENCE_LIMIT = 24 * 1024 * 1024
 _SOURCE_STATES = {"pending", "running", "ok", "empty", "partial", "failed", "timeout", "limited"}
 _REPORT_STATE = re.compile(rb'(<html\b[^>]*\bdata-campus-state=")(base|final|partial|ended)(")', re.I)
 _STAGES = {"search", "first_report", "ai", "geolocation", "topics", "report", "index"}
+_PROFILE = re.compile(r'<meta name="nd-report-profile" content="([^"]{1,300})">')
+_ACTIVITY = re.compile(r'<script type="application/json" id="nd-research-data">(.*?)</script>', re.S)
+_TITLE = re.compile(r"<h3\b[^>]*>(.*?)</h3>", re.S)
+_SECTIONS = {"paper": "papers", "news": "policy", "trial": "trials", "industry": "industry",
+             "conference": "conferences"}
 
 
 def report_state(report: Path) -> str | None:
@@ -23,6 +33,25 @@ def report_state(report: Path) -> str | None:
         return match[2].decode() if match else "legacy"
     except OSError:
         return None
+
+
+def report_profile(report: Path) -> str | None:
+    if report.is_symlink():
+        return None
+    try:
+        info = report.stat()
+        return _read_report_profile(report, (info.st_ino, info.st_mtime_ns, info.st_size))
+    except (OSError, UnicodeError):
+        return None
+
+
+@lru_cache(maxsize=128)
+def _read_report_profile(report: Path, revision: tuple[int, int, int]) -> str | None:
+    with report.open(encoding="utf-8") as stream:
+        # Translations and shared report styles can precede metadata in saved reports.
+        head = stream.read(256 * 1024).split("</head>", 1)[0]
+    match = _PROFILE.search(head)
+    return unescape(match[1]) if match else None
 
 
 def close_base_report(report: Path) -> None:
@@ -56,7 +85,7 @@ def save_evidence(report: Path, row: dict) -> None:
     )}, "stage_seconds": row.get("stage_seconds") or {}})
 
 
-def ingest_evidence(report: Path, profile: str, mode: str) -> None:
+def ingest_evidence(report: Path, profile: str, mode: str) -> bool:
     from . import history
 
     path = evidence_path(report)
@@ -64,15 +93,58 @@ def ingest_evidence(report: Path, profile: str, mode: str) -> None:
         with path.open("rb") as stream:
             raw = stream.read(EVIDENCE_LIMIT + 1)
         if len(raw) > EVIDENCE_LIMIT:
-            return
+            return False
         row = json.loads(raw)
         if row.get("profile") != profile or row["snapshot"].get("mode") != mode:
-            return
+            return False
         history.import_campus_report(report.name, row)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return
-    finally:
-        path.unlink(missing_ok=True)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return False
+    path.unlink(missing_ok=True)
+    return True
+
+
+def recover_archive_evidence(report: Path, started_at: datetime, profile: str | None = None,
+                             mode: str = "archive") -> bool:
+    """Recover saved card evidence without inventing retrieval rules or source diagnostics."""
+    from . import history
+    from .report_pages import read_report
+
+    profile = profile or report_profile(report)
+    if not profile or report_state(report) not in {"legacy", "final", "partial"}:
+        return False
+    try:
+        saved = read_report(report)
+        if not (matched := _ACTIVITY.search(saved.html)):
+            return False
+        activity = json.loads(matched[1])
+        by_section = {name: [] for name in _SECTIONS.values()}
+        for identifier in activity["order"]:
+            row = activity["records"][identifier]
+            by_section[_SECTIONS[row["category"]]].append((identifier, row))
+        records = []
+        for section, cards in saved.sections.items():
+            rows = by_section[section]
+            if len(rows) != len(cards):
+                return False
+            for card, (identifier, row) in zip(cards, rows):
+                body = saved.render_cards([card])
+                title = _TITLE.search(body)
+                if title is None or ' '.join(unescape(re.sub(r"<[^>]*>", "", title[1])).split()) != ' '.join(row["title"].split()):
+                    return False
+                records.append({**row, "ids": [identifier], "archive_feedback_key": card.key,
+                                "details": {"summary": row.get("summary") or ""}})
+        if not records or len(records) != len(activity["order"]):
+            return False
+        history.import_campus_report(report.name, {
+            "fingerprint": "archive:" + report.name, "profile": profile, "started_at": started_at.isoformat(),
+            "finished_at": started_at.isoformat(), "item_count": len(records),
+            "source_counts": dict(Counter(row["source"] for row in records)),
+            "snapshot": {"mode": mode, "reconstructed": True, "records": records, "sources": []},
+        })
+    except (OSError, TypeError, ValueError, KeyError, sqlite3.Error):
+        return False
+    return True
 
 
 def _write_document(path: Path, data: dict) -> None:

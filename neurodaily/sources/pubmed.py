@@ -91,7 +91,8 @@ def _parse_article(pubmed_article) -> Item | None:
         return None
 
     journal_el = medline.find("Journal")
-    journal = _text(journal_el, "Title") if journal_el is not None else ""
+    journal = (_text(journal_el, "Title") or _text(citation, "MedlineJournalInfo/MedlineTA")
+               or _text(journal_el, "ISOAbbreviation"))
     doi = ""
     for eid in medline.findall("ELocationID"):
         if eid.get("EIdType") == "doi":
