@@ -24,6 +24,7 @@ NEURODAILY_CAMPUS_AUTH=local NEURODAILY_CAMPUS_ORIGIN=http://127.0.0.1:18041 \
 
 ## 文档与测试
 
+- [校园版部署状态与验收记录](docs/CAMPUS_STATUS.md)
 - [云主机部署、HTTPS 与模型配置](docs/CAMPUS_DEPLOYMENT.md)
 - [技术架构、账号隔离与接口](docs/CAMPUS_ARCHITECTURE.md)
 - [压力测试方法和复现命令](docs/CAMPUS_LOAD_TEST.md)
