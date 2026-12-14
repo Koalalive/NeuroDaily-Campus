@@ -76,8 +76,8 @@ button:hover{border-color:var(--accent);color:var(--accent)}
   <p id="schedule-summary" class="sub" hidden></p>
   <section id="setup">
     <label for="hours">临时覆盖时间范围（小时，可选）</label>
-    <input id="hours" type="number" min="1" max="8760" value="240" placeholder="默认 240；留空使用已保存设置">
-    <small>默认 240 小时（10 天）；可改为 36（最近 36 小时）等。手动填写后，论文、临床试验、融资、产业和新闻都会使用该窗口。</small>
+    <input id="hours" type="number" min="1" max="8760" placeholder="留空使用已保存的设置">
+    <small>各来源默认检索最近 36 小时。填写小时数可临时覆盖本次检索的时间范围。</small>
     <div class="actions"><button id="cancel" type="button">返回设置</button><button id="go" type="button">▸ 开始检索</button></div>
   </section>
   <section id="live" class="run-live" hidden>
@@ -211,16 +211,24 @@ button:hover{border-color:var(--accent);color:var(--accent)}
   }
   async function poll(id,tries){
     try{
-      var run=await currentSearch();
-      if(!campus&&(!run||run.id!==id)){
-        var response=await fetch('/api/history/'+id);
-        if(response.ok)run=(await response.json()).task;
+      var current=await currentSearch();
+      var run=current;
+      if(!run||run.id!==id){
+        var response=await fetch((campus?'/api/run/':'/api/history/')+encodeURIComponent(id),{cache:'no-store'});
+        if(response.ok){
+          var result=await response.json();
+          run=campus?result:result.task;
+        }else if(campus&&response.status===404){
+          sharedBusy=['running','queued'].includes(current?.status);
+          failed('上次检索中断，可在运行历史中查看。');
+          return;
+        }
       }
       if(run&&run.id===id){
         render(run);
         if(!['running','queued'].includes(run.status)){
           submitting=false;
-          sharedBusy=false;
+          sharedBusy=campus&&current?.id!==id&&['running','queued'].includes(current?.status);
           updateButton();
           if(campus){
             if(run.status==='completed'&&run.report_ready&&window.parent===window)window.location.href=run.report_url;
@@ -242,13 +250,6 @@ button:hover{border-color:var(--accent);color:var(--accent)}
   cancelRun.onclick=async function(){if(!runId)return;cancelRun.disabled=true;try{var r=await fetch('/api/run/'+runId+'/cancel',{method:'POST'});if(!r.ok)throw new Error();set('正在取消…');}catch(e){set('取消失败，请查看任务详情。',false);}finally{setTimeout(function(){cancelRun.disabled=false;},1500);}};
   document.getElementById('cancel').onclick=function(){location.href='/settings';};
   go.onclick=async function(){var value=document.getElementById('hours').value;var h=Number(value);if(value&&(!Number.isInteger(h)||h<1||h>8760)){failed('请输入 1–8760 的整数小时');return;}submitting=true;updateButton();set('已启动，正在检索…');try{var r=await fetch('/api/run?force=1'+(value?'&hours='+h:''),{method:'POST'});var d=await r.json();if(r.status===409){submitting=false;sharedBusy=true;updateButton();set('已有检索正在运行。');await refresh();return;}if(!r.ok)throw new Error(t(d.detail||d.error||'启动失败'));runId=d.task_id;poll(d.task_id,0);}catch(e){failed('× '+e.message);}};
-  if(campus)fetch('/api/config',{cache:'no-store'}).then(function(response){return response.json();}).then(function(cfg){
-    if(cfg.windows?.manual_paper_hours){
-      var input=document.getElementById('hours');
-      input.placeholder='默认 '+cfg.windows.manual_paper_hours+'；留空使用已保存设置';
-      input.value=cfg.windows.manual_paper_hours;
-    }
-  }).catch(function(){});
   go.disabled=true;refresh();setInterval(refresh,2000);document.addEventListener('visibilitychange',refresh);
 })();
 </script>

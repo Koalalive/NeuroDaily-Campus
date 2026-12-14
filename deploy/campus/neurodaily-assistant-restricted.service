@@ -1,0 +1,33 @@
+[Unit]
+Description=NeuroDaily restricted search configuration assistant
+After=neurodaily-model-proxy.service
+Requires=neurodaily-model-proxy.service
+
+[Service]
+Type=simple
+User=neurodaily-assistant
+Group=neurodaily-campus
+WorkingDirectory=/opt/neurodaily-assistant/current
+Environment=NDA_SKILLS_ROOT=/opt/neurodaily-assistant/current/skills
+Environment=NDA_DRAFT_ROOT=/var/lib/neurodaily-assistant/drafts
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=neurodaily-model-queue:/etc/neurodaily-campus/model-queue.key
+ExecStart=/opt/neurodaily-campus/current/.venv/bin/python -m uvicorn engine_app:app --uds /run/neurodaily-assistant/assistant.sock --no-access-log
+RuntimeDirectory=neurodaily-assistant
+RuntimeDirectoryMode=0750
+StateDirectory=neurodaily-assistant
+StateDirectoryMode=0700
+UMask=0007
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+NoNewPrivileges=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+TasksMax=64
+MemoryMax=512M
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

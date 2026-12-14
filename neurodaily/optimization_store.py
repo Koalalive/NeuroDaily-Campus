@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS network_budgets (
   requests INTEGER NOT NULL DEFAULT 0, finished REAL, reason TEXT,
   PRIMARY KEY(run_id, phase)
 );
+CREATE TABLE IF NOT EXISTS evidence_observations (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE, phase TEXT NOT NULL,
+  unit TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(run_id, phase, unit)
+);
 CREATE TABLE IF NOT EXISTS labelled_records (
   scope TEXT NOT NULL, record_id TEXT NOT NULL, label_id TEXT NOT NULL, relevant INTEGER NOT NULL, report_date TEXT,
   origin TEXT NOT NULL DEFAULT 'workbench',
@@ -189,7 +193,8 @@ class Store:
             raise LookupError("Optimisation run not found")
         return json.loads(row[0]) if row else None
 
-    def update(self, scope, run_id, changes, *, expect=None, message=None, expected_labels=None, finish_budget=None):
+    def update(self, scope, run_id, changes, *, expect=None, message=None, expected_labels=None,
+               finish_budget=None, clear_observations=None):
         with self.connect(write=True) as conn:
             row = conn.execute("SELECT data FROM runs WHERE scope=? AND id=?", (scope, run_id)).fetchone()
             if row is None:
@@ -211,6 +216,9 @@ class Store:
             self._touch(conn, scope)
             if finish_budget is not None:
                 self._budget_progress(conn, run_id, finish_budget, finish=True)
+            if clear_observations is not None:
+                conn.execute("DELETE FROM evidence_observations WHERE run_id=? AND phase=?",
+                             (run_id, clear_observations))
             if message:
                 role, text = message
                 conn.execute("INSERT INTO messages(conversation_id, role, text, created_at) VALUES (?, ?, ?, ?)",
@@ -237,6 +245,17 @@ class Store:
             conn.execute("""INSERT OR IGNORE INTO network_budgets(run_id, phase, request_limit, seconds_limit, started)
                 VALUES (?, ?, ?, ?, ?)""", (run_id, phase, request_limit, seconds_limit, time()))
 
+    def observations(self, run_id, phase):
+        with self.connect() as conn:
+            return {row["unit"]: json.loads(row["data"]) for row in conn.execute(
+                "SELECT unit, data FROM evidence_observations WHERE run_id=? AND phase=?", (run_id, phase))}
+
+    def save_observation(self, scope, run_id, phase, unit, data):
+        with self.connect(write=True) as conn:
+            if self._running(conn, scope, run_id):
+                conn.execute("INSERT OR IGNORE INTO evidence_observations VALUES (?, ?, ?, ?)",
+                             (run_id, phase, unit, json.dumps(data, ensure_ascii=False)))
+
     def reserve_request(self, scope, run_id, phase):
         with self.connect(write=True) as conn:
             if not self._running(conn, scope, run_id):
@@ -256,22 +275,25 @@ class Store:
             conn.execute("UPDATE network_budgets SET requests=requests+1 WHERE run_id=? AND phase=?", (run_id, phase))
             return remaining, None
 
-    def budget_progress(self, run_id, phase, *, finish=False):
+    def budget_progress(self, run_id, phase, *, finish=False, exact=False, exhausted=False):
         with self.connect(write=True) as conn:
-            return self._budget_progress(conn, run_id, phase, finish=finish)
+            return self._budget_progress(conn, run_id, phase, finish=finish, exact=exact, exhausted=exhausted)
 
     @classmethod
-    def _budget_progress(cls, conn, run_id, phase, *, finish):
+    def _budget_progress(cls, conn, run_id, phase, *, finish, exact=False, exhausted=False):
         row = cls._budget(conn, run_id, phase)
         if row is None:
             return None
         now = time()
         elapsed = max(0, (row["finished"] if row["finished"] is not None else now) - row["started"])
-        reason = row["reason"] or ("online_time_budget_exhausted" if elapsed >= row["seconds_limit"] else None)
+        reason = row["reason"] or ("online_time_budget_exhausted" if exhausted or elapsed >= row["seconds_limit"] else None)
         if reason != row["reason"] or (finish and row["finished"] is None):
             conn.execute("UPDATE network_budgets SET reason=?, finished=COALESCE(finished, ?) WHERE run_id=? AND phase=?",
                          (reason, now if finish else None, run_id, phase))
-        return cls._public_budget({**dict(row), "reason": reason}, now)
+        public = cls._public_budget({**dict(row), "reason": reason}, now)
+        if exact:
+            public["elapsed_seconds"] = elapsed
+        return public
 
     @staticmethod
     def _budget(conn, run_id, phase):
@@ -288,7 +310,7 @@ class Store:
     def _budgets(cls, conn, run_id):
         now = time()
         return [cls._public_budget(row, now) for row in conn.execute(
-            "SELECT * FROM network_budgets WHERE run_id=? ORDER BY started", (run_id,))]
+            "SELECT * FROM network_budgets WHERE run_id=? ORDER BY started, rowid", (run_id,))]
 
     @staticmethod
     def _label(conn, scope, ids, relevant, date):

@@ -3,18 +3,26 @@ from contextlib import closing
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
 import httpx
 
 from neurodaily.campus import SESSION_COOKIE, TUNNEL_SESSION_COOKIE, create_campus_app
+from neurodaily.campus_queue import SearchQueue
 from neurodaily.campus_run_view import recover_archive_evidence, save_evidence
+from neurodaily.report_security import prepare_report
 from neurodaily.campus_sandbox import publish_report
 from neurodaily.campus_schedule import CAMPUS_TZ, DailyRun, DailySettings, next_run, next_slot
+from neurodaily.config import Config
 from neurodaily.history import get_run, import_campus_report
+from neurodaily.optimization import Optimizer, _candidate_config
+from neurodaily.optimization_evidence import CAPTURE_VERSION
+from neurodaily.optimization_store import Store
 from neurodaily.report_feedback import record_key
 from neurodaily.workspace_state import account_output
 
@@ -87,6 +95,81 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
 
     async def sign_in(self, client, username, path="/auth/register", password=PASSWORD):
         return await client.post(path, data={"username": username, "password": password})
+
+    async def wait_for_run(self, client, status):
+        async def poll():
+            while True:
+                result = (await client.get("/api/reports")).json()
+                if result["status"] == status:
+                    return result
+                await asyncio.sleep(.02)
+        return await asyncio.wait_for(poll(), timeout=5)
+
+    async def test_workbench_applies_and_rolls_back_an_unnormalized_campus_preset(self):
+        async def wait_for_status(target):
+            async def poll():
+                while (await client.get("/api/optimization/status")).json()["run"]["status"] != target:
+                    await asyncio.sleep(.02)
+            await asyncio.wait_for(poll(), timeout=5)
+
+        async with self.app.router.lifespan_context(self.app):
+            client = self.client()
+            await self.sign_in(client, "alice")
+            await client.put("/api/settings", json={"preset": "oncology", "scheduled": {"enabled": False}})
+            workspace, = self.root.glob("local-*")
+            baseline = (await client.get("/api/config")).json()
+            base = Config.from_dict(baseline)
+            store = Store(workspace / "output" / "search_optimization.db")
+            scope = Optimizer(str(workspace / "settings.json"), store).scope_for(base.profile)
+            conversation = store.conversation(scope, base.profile, new=True)
+            patch_data = {"global_keywords": [*base.global_keywords, "fixture keyword"]}
+            row = store.launch(scope, conversation, {
+                "base": base.to_dict(), "base_version": base.version(), "stage": "review", "labels": [],
+            }, "Review a keyword")
+            store.update(scope, row["id"], {
+                "status": "review", "snapshot": {"version": CAPTURE_VERSION},
+                "choices": [{"id": "candidate", "patch": patch_data}],
+            })
+            run = "/api/optimization/runs/" + row["id"]
+            self.assertEqual((await client.post(run + "/accept", json={"candidate_id": "candidate"})).status_code, 200)
+            await wait_for_status("applied")
+            actual = Config.from_dict((await client.get("/api/config")).json())
+            self.assertEqual(store.get(scope, row["id"])["applied_version"], actual.version())
+            # Simulate an already applied record persisted by the previous release.
+            raw = _candidate_config(base, patch_data).version()
+            self.assertNotEqual(raw, actual.version())
+            store.update(scope, row["id"], {"applied_version": raw})
+            self.assertEqual((await client.post(run + "/rollback")).status_code, 200)
+            await wait_for_status("rolled_back")
+            self.assertEqual((await client.get("/api/config")).json(), baseline)
+
+    async def test_workbench_can_start_another_account_while_a_worker_waits(self):
+        entered, release, second_started = Event(), Event(), Event()
+        workspaces = []
+
+        def tick(engine, _stop):
+            if engine.workspace.name == workspaces[0]:
+                entered.set()
+                release.wait(6)
+            else:
+                second_started.set()
+
+        with (patch("neurodaily.campus_optimization.configured", return_value=True),
+              patch("neurodaily.campus_optimization.CampusOptimizer.tick", new=tick)):
+            async with self.app.router.lifespan_context(self.app):
+                first, second = self.client(), self.client()
+                await self.sign_in(first, "alice")
+                workspaces.extend(path.name for path in self.root.glob("local-*") if path.is_dir())
+                try:
+                    one = await first.post("/api/optimization/messages", json={"text": "First fixture"})
+                    self.assertEqual(one.status_code, 200)
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                    await self.sign_in(second, "bobby")
+                    two = await second.post("/api/optimization/messages", json={"text": "Second fixture"})
+                    self.assertEqual(two.status_code, 200)
+                    self.assertTrue(await asyncio.to_thread(second_started.wait, 1.5))
+                finally:
+                    release.set()
 
     async def test_login_opens_settings_and_manual_search_requires_saved_settings(self):
         client = self.client()
@@ -224,7 +307,19 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
                 "started_at": "2026-12-06T09:00:00", "finished_at": "2026-12-06T09:00:01",
                 "item_count": 1, "source_counts": {"pubmed": 1},
                 "snapshot": {"mode": "manual", "records": [record], "sources": []}})
-        response = await owner.get("/reports/" + name)
+        with patch("neurodaily.campus.prepare_report", wraps=prepare_report) as sanitize:
+            response = await owner.get("/reports/" + name)
+            repeated = await owner.get("/reports/" + name)
+            self.assertEqual(sanitize.call_count, 1)
+            first_nonce = re.search(r"script-src 'nonce-([^']+)'", response.headers["content-security-policy"])[1]
+            next_nonce = re.search(r"script-src 'nonce-([^']+)'", repeated.headers["content-security-policy"])[1]
+            self.assertNotEqual(first_nonce, next_nonce)
+            self.assertIn(f'<script nonce="{next_nonce}"', repeated.text)
+            self.assertNotIn(first_nonce, repeated.text)
+            (output / name).write_text('<html><body>Updated report</body></html>')
+            refreshed = await owner.get("/reports/" + name)
+            self.assertIn("Updated report", refreshed.text)
+            self.assertEqual(sanitize.call_count, 2)
         self.assertIn('id="nd-report-feedback" data-run-id="1"', response.text)
         self.assertNotIn("window.untrusted", response.text)
         self.assertIn("nonce-", response.headers["content-security-policy"])
@@ -355,7 +450,7 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
                 generator.assert_not_awaited()
                 current += timedelta(minutes=1)
                 await asyncio.wait_for(ran.wait(), timeout=4)
-                result = (await alice.get("/api/reports")).json()
+                result = await self.wait_for_run(alice, "completed")
                 self.assertEqual(result["status"], "completed")
                 self.assertTrue(result["search"]["automatic"])
                 self.assertEqual(result["schedule"]["last_run"]["status"], "completed")
@@ -463,7 +558,7 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
                 current += timedelta(minutes=6)
                 await asyncio.wait_for(succeeded.wait(), timeout=2)
                 self.assertEqual(filenames, [filenames[0]] * 2)
-                self.assertEqual((await owner.get("/api/reports")).json()["status"], "completed")
+                await self.wait_for_run(owner, "completed")
                 table = (await owner.get("/history")).text
                 self.assertIn("第 1 次", table)
                 self.assertIn("超过运行时限", table)
@@ -499,10 +594,50 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(rerun.wait(), timeout=3)
                 client = self.client(app=restarted)
                 await self.sign_in(client, "alice", "/auth/login")
-                status = (await client.get("/api/reports")).json()
+                status = await self.wait_for_run(client, "completed")
                 self.assertEqual(status["status"], "completed")
                 self.assertEqual(status["schedule"]["state"], "disabled")
         self.assertEqual(received, [(admitted.json()["task_id"], 42)] * 2)
+
+    async def test_completion_retries_after_sqlite_write_lock(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        failed = Event()
+        record_completion = SearchQueue.finish
+
+        def finish(queue, *args, **kwargs):
+            try:
+                return record_completion(queue, *args, **kwargs)
+            except sqlite3.OperationalError:
+                failed.set()
+                raise
+
+        async def generate(workspace, _settings, _preset, filename, **_options):
+            started.set()
+            await release.wait()
+            output = workspace / "output"
+            output.mkdir(exist_ok=True)
+            (output / filename).write_text('<html data-campus-state="final"></html>')
+
+        with (patch.object(SearchQueue, "finish", finish),
+              patch("neurodaily.campus._generate_report", side_effect=generate)):
+            async with self.app.router.lifespan_context(self.app):
+                client = self.client()
+                await self.sign_in(client, "alice")
+                first = await client.post("/api/run", json={"demo": True})
+                await asyncio.wait_for(started.wait(), timeout=3)
+                with closing(sqlite3.connect(self.root / "campus-search.sqlite3")) as writer:
+                    writer.execute("BEGIN IMMEDIATE")
+                    release.set()
+                    self.assertTrue(await asyncio.to_thread(failed.wait, 5))
+                    writer.rollback()
+                for _ in range(150):
+                    status = (await client.get("/api/reports")).json()["status"]
+                    if status != "running":
+                        break
+                    await asyncio.sleep(.02)
+                self.assertEqual(status, "completed")
+                self.assertEqual((await client.get("/reports/" + first.json()["task_id"])).status_code, 200)
+                self.assertEqual((await client.post("/api/run", json={"demo": True})).status_code, 202)
 
     async def test_timeout_ends_interim_report_and_share_keeps_completed_report(self):
         async def generate(workspace, _settings, _preset, filename, **_options):
@@ -536,6 +671,75 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(opened.headers["location"], "/share/reports/" + complete)
         self.assertEqual((await guest.get("/share/reports/" + admitted.json()["task_id"])).status_code, 404)
 
+    async def test_manual_run_can_be_polled_after_the_daily_run_starts(self):
+        current = datetime(2026, 12, 14, 7, 59, tzinfo=CAMPUS_TZ)
+        manual_started = asyncio.Event()
+        finish_manual = asyncio.Event()
+        daily_started = asyncio.Event()
+
+        async def worker(workspace, _settings, _preset, filename, *, mode, **_options):
+            if mode == "daily":
+                daily_started.set()
+                await asyncio.Future()
+            manual_started.set()
+            await finish_manual.wait()
+            (workspace / "output" / filename).write_text('<html data-campus-state="final"></html>')
+
+        with (patch("neurodaily.campus_schedule.campus_now", side_effect=lambda: current),
+              patch("neurodaily.campus_schedule.POLL_SECONDS", 0.02),
+              patch("neurodaily.campus._generate_report", side_effect=worker),
+              patch("neurodaily.campus.ingest_evidence", return_value=True)):
+            async with self.app.router.lifespan_context(self.app):
+                owner = self.client()
+                await self.sign_in(owner, "alice")
+                await owner.put("/api/settings", json={"scheduled": {"enabled": True}})
+                admitted = await owner.post("/api/run")
+                self.assertEqual(admitted.status_code, 202)
+                filename = admitted.json()["task_id"]
+                await asyncio.wait_for(manual_started.wait(), 2)
+
+                task_url = "/api/run/" + filename
+                active = await owner.get(task_url)
+                self.assertEqual(active.status_code, 200)
+                self.assertEqual(active.json()["status"], "running")
+                current += timedelta(minutes=2)
+                finish_manual.set()
+                await asyncio.wait_for(daily_started.wait(), 2)
+                now_running = (await owner.get("/api/reports")).json()["search"]
+                self.assertNotEqual(now_running["id"], filename)
+                self.assertTrue(now_running["automatic"])
+
+                finished = (await owner.get(task_url)).json()
+                self.assertEqual((finished["id"], finished["status"]), (filename, "completed"))
+                self.assertFalse(finished["automatic"])
+                self.assertTrue(finished["report_ready"])
+                self.assertEqual(finished["started_at"], "2026-12-14T07:59:00+08:00")
+                second = self.client()
+                await self.sign_in(second, "bob")
+                self.assertEqual((await second.get(task_url)).status_code, 404)
+
+    async def test_latest_report_prefers_live_reports_even_with_many_newer_demos(self):
+        owner = self.client()
+        await self.sign_in(owner, "alice")
+        workspace, = self.root.glob("local-*")
+        output = workspace / "output"
+        output.mkdir()
+        demo = "neurodaily_campus_20261214T001500Z-0000000000000033-demo.html"
+        (output / demo).write_text("<html>Fixture demo report</html>")
+        self.assertIn("Fixture demo report", (await owner.get("/report/latest")).text)
+
+        live = "neurodaily_campus_20261213T001500Z-0000000000000000.html"
+        (output / live).write_text('<html data-campus-state="final">Fixture live report</html>')
+        for sequence in range(51):
+            (output / f"neurodaily_campus_20261214T001500Z-{sequence:016x}-demo.html").write_text(
+                "<html>Fixture demo report</html>")
+        result = (await owner.get("/api/reports")).json()
+        self.assertEqual(len(result["reports"]), 50)
+        self.assertEqual(result["latest_report"], live)
+        self.assertIn("Fixture live report", (await owner.get("/report/latest")).text)
+        self.assertIn('/reports/' + demo, (await owner.get("/history")).text)
+        self.assertIn("Fixture demo report", (await owner.get("/reports/" + demo)).text)
+
     async def test_interrupted_scheduled_search_resumes_with_the_same_report_name(self):
         current = datetime(2026, 12, 6, 8, 5, tzinfo=CAMPUS_TZ)
         started = asyncio.Event()
@@ -565,6 +769,9 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
             async with self.app.router.lifespan_context(self.app):
                 await asyncio.wait_for(resumed.wait(), timeout=4)
                 self.assertEqual(filenames, [filenames[0], filenames[0]])
+                returning = self.client()
+                returning.cookies.update(client.cookies)
+                await self.wait_for_run(returning, "completed")
 
     async def test_accounts_and_reports_are_isolated_across_restart(self):
         alice, bob = self.client(), self.client()
@@ -599,9 +806,32 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
 
         self.app = create_campus_app(self.root, ORIGIN, local_auth=True)
         returning = self.client()
-        self.assertEqual((await self.sign_in(returning, "ALICE", "/auth/login")).status_code, 303)
+        returning.cookies.update(alice.cookies)
         self.assertEqual((await returning.get("/api/settings")).json()["preset"], "oncology")
         self.assertEqual((await returning.get(report)).status_code, 200)
+
+    async def test_password_change_and_admin_reset_revoke_sessions(self):
+        owner, other = self.client(), self.client()
+        self.assertEqual((await self.sign_in(owner, "alice")).status_code, 303)
+        self.assertEqual((await self.sign_in(other, "alice", "/auth/login")).status_code, 303)
+        self.assertEqual((await other.get("/auth/password")).status_code, 200)
+        replacement = "another strong test password"
+        change = await owner.post("/auth/password", data={
+            "current_password": PASSWORD, "new_password": replacement,
+        })
+        self.assertEqual(change.status_code, 200)
+        self.assertEqual((await other.get("/api/settings")).status_code, 401)
+        self.assertEqual((await self.sign_in(owner, "alice", "/auth/login")).status_code, 401)
+        self.assertEqual((await self.sign_in(owner, "alice", "/auth/login", replacement)).status_code, 303)
+
+        from neurodaily.campus_accounts import Accounts
+
+        code = Accounts(self.root).issue_reset_code("alice")
+        reset = {"username": "alice", "code": code, "new_password": PASSWORD}
+        self.assertEqual((await other.post("/auth/reset", data=reset)).status_code, 200)
+        self.assertEqual((await owner.get("/api/settings")).status_code, 401)
+        self.assertEqual((await other.post("/auth/reset", data=reset)).status_code, 400)
+        self.assertEqual((await self.sign_in(owner, "alice", "/auth/login")).status_code, 303)
 
     async def test_invalid_login_cross_origin_and_logout(self):
         client = self.client()

@@ -37,7 +37,10 @@ _FALLBACK_CN_KEYWORDS = (
 
 
 def _query(opts: dict) -> str:
-    queries = opts.get("queries") or opts.get("queries_zh") or opts.get("query") or DEFAULT_QUERIES
+    query = opts.get("query")
+    if isinstance(query, str):
+        query = query.strip()
+    queries = query or opts.get("queries") or opts.get("queries_zh") or DEFAULT_QUERIES
     if isinstance(queries, str):
         queries = [queries]
     return " OR ".join(f"({str(q).strip()})" for q in queries if str(q).strip())

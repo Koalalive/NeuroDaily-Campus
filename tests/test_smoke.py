@@ -522,12 +522,15 @@ class WindowTests(unittest.TestCase):
         self.assertFalse(DEFAULT_CONFIG().output["seen_dedup"])
 
     def test_default_windows(self):
-        w = DEFAULT_CONFIG().windows
-        for key in ("daily_paper_hours", "daily_trials_hours", "news_hours"):
-            self.assertEqual(w[key], 36)
-        self.assertEqual(w["trials_hours"], 168)
-        self.assertEqual(w["funding_hours"], 168)
-        self.assertGreaterEqual(w["manual_paper_hours"], 36)
+        from neurodaily.digest import _windows
+
+        config = DEFAULT_CONFIG()
+        for saved in (config.windows, {}, {"other_lookback_days": 3}):
+            config.windows = saved
+            for mode in ("daily", "manual"):
+                windows, other = _windows(config, mode)
+                self.assertEqual(set(windows.values()), {36})
+                self.assertEqual(other, 72 if "other_lookback_days" in saved else 36)
 
     def test_daily_trials_default_applies_to_existing_profiles(self):
         from datetime import datetime, timedelta

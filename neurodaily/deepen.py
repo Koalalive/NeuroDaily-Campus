@@ -20,6 +20,8 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from . import sjtu_model
+
 CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "onthisday_deep.json")
 
 SYSTEM_PROMPT = (
@@ -92,7 +94,8 @@ def _prompt_for(e: dict) -> str:
 def _call_llm(client, model: str, e: dict) -> str:
     import time
     last = None
-    for attempt in range(4):
+    proxied = sjtu_model.proxy_enabled()
+    for attempt in range(1 if proxied else 4):
         try:
             resp = client.post(
                 "/chat/completions",
@@ -105,7 +108,8 @@ def _call_llm(client, model: str, e: dict) -> str:
                         {"role": "user", "content": _prompt_for(e)},
                     ],
                 },
-                timeout=180,
+                headers=sjtu_model.proxy_headers(120) if proxied else None,
+                timeout=sjtu_model.proxy_timeout(120) if proxied else 180,
             )
             if resp.status_code == 429:
                 raise RuntimeError("429 rate limited")
@@ -116,6 +120,8 @@ def _call_llm(client, model: str, e: dict) -> str:
                 raise ValueError("too short")
             return text
         except Exception as exc:
+            if proxied:
+                raise
             last = exc
             import random
             time.sleep(min(20, (2 ** attempt) + random.random() * 2))
@@ -126,11 +132,16 @@ def expand_llm(limit: int | None = None, model: str | None = None,
                base_url: str | None = None, api_key: str | None = None,
                concurrency: int = 4) -> int:
     import httpx
+    proxied = sjtu_model.proxy_enabled()
     api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
-    if not api_key:
+    if not api_key and not proxied:
         raise SystemExit("缺少 OPENAI_API_KEY（或传入 --api-key）。可用 --backend template 离线生成。")
     base_url = (base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
     model = model or os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"
+    if proxied:
+        base_url = sjtu_model.PROXY_BASE_URL
+        if model not in (sjtu_model.MODEL, "deepseek-reasoner", "qwen"):
+            model = sjtu_model.MODEL
 
     todo = targets()
     if limit:
@@ -141,7 +152,8 @@ def expand_llm(limit: int | None = None, model: str | None = None,
 
     cache = load_cache()
     done = 0
-    with httpx.Client(base_url=base_url, headers={"Authorization": f"Bearer {api_key}"}) as client:
+    headers = None if proxied else {"Authorization": f"Bearer {api_key}"}
+    with httpx.Client(base_url=base_url, headers=headers, trust_env=not proxied) as client:
         with ThreadPoolExecutor(max_workers=max(1, concurrency)) as ex:
             futs = {ex.submit(_call_llm, client, model, e): e for e in todo}
             for fut in as_completed(futs):

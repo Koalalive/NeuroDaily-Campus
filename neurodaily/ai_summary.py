@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from threading import BoundedSemaphore
@@ -59,6 +60,8 @@ _MODEL_FAKE_IP_HOSTS = frozenset({"api.deepseek.com", "api.openai.com"})
 
 class _ModelTransport(_SourceTransport):
     def _addresses(self, request: httpx.Request, host: str, port: int) -> tuple[str, ...]:
+        if sjtu_model.proxy_enabled() and str(request.url) == sjtu_model.PROXY_BASE_URL + "/chat/completions":
+            return ("127.0.0.1",)
         return service_addresses(host, port, "NEURODAILY_AI_PRIVATE_HOSTS",
                                  loopback_only=request.url.scheme == "http", fake_ip_hosts=_MODEL_FAKE_IP_HOSTS)
 
@@ -108,9 +111,11 @@ def load_cfg() -> dict:
     except Exception:
         pass
     if sjtu_model.configured():
-        path = sjtu_model.key_path()
+        proxied = sjtu_model.proxy_enabled()
+        path = None if proxied else sjtu_model.key_path()
         cfg.pop("api_key", None)
-        cfg.update(enabled=True, base_url=sjtu_model.BASE_URL, model=sjtu_model.MODEL,
+        cfg.update(enabled=True, base_url=sjtu_model.PROXY_BASE_URL if proxied else sjtu_model.BASE_URL,
+                   model=sjtu_model.MODEL,
                    api_key_env="", api_key_file=str(path) if path else "")
     return cfg
 
@@ -118,6 +123,8 @@ def load_cfg() -> dict:
 def _key_and_source(cfg: dict) -> tuple[str, str]:
     if sjtu_model.broker_path():
         return "sjtu-broker", "broker"
+    if sjtu_model.proxy_enabled():
+        return "sjtu-proxy", "proxy"
     if path := sjtu_model.key_path():
         key = sjtu_model.credential(path)
         return (key, "file") if key else ("", "")
@@ -508,11 +515,28 @@ def _write_cache(path: str, text: str, model: str, refs: dict | None = None) -> 
 
 def _chat_request(base_url: str, model: str, key: str, messages: list[dict],
                   max_tokens: int | None, timeout: int, **options) -> dict:
+    if broker := sjtu_model.broker_path():
+        def send_broker():
+            with (_AI_LIMIT or nullcontext()):
+                return _send_chat_request(sjtu_model.BASE_URL, sjtu_model.MODEL, "", messages, max_tokens,
+                                          timeout, broker=broker, **options)
+
+        try:
+            return send_broker()
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 429:
+                raise
+            delay = sjtu_model.retry_after_seconds(exc.response.headers.get("Retry-After"), time.time())
+            if delay is None or delay > sjtu_model.WINDOW_SECONDS:
+                raise
+            time.sleep(max(1, delay))
+        return send_broker()
+
     path = sjtu_model.key_path()
     with (_AI_LIMIT or nullcontext()):
-        if broker := sjtu_model.broker_path():
+        if sjtu_model.proxy_enabled():
             return _send_chat_request(sjtu_model.BASE_URL, sjtu_model.MODEL, "", messages, max_tokens,
-                                      timeout, broker=broker, **options)
+                                      timeout, proxy=True, **options)
         if path is None:
             return _send_chat_request(base_url, model, key, messages, max_tokens, timeout, **options)
         return sjtu_model.request_with_quota(
@@ -526,7 +550,8 @@ def _send_chat_request(base_url: str, model: str, key: str, messages: list[dict]
                        max_tokens: int | None, timeout: int, *, purpose: str = "other",
                        run_id: int | None = None, profile: str | None = None,
                        temperature: float = 0.4, response_format: dict | None = None,
-                       optimization_context: dict | None = None, broker: str | None = None) -> dict:
+                       optimization_context: dict | None = None, broker: str | None = None,
+                       proxy: bool = False) -> dict:
     base_url = _api_base(base_url)
     url = base_url + "/chat/completions"
     request = {"model": model, "temperature": temperature, "messages": messages}
@@ -551,6 +576,10 @@ def _send_chat_request(base_url: str, model: str, key: str, messages: list[dict]
     try:
         if broker:
             response = sjtu_model.broker_request(broker, request, timeout)
+        elif proxy:
+            response = _AI_CLIENT.post(sjtu_model.PROXY_BASE_URL + "/chat/completions",
+                                       headers=sjtu_model.proxy_headers(timeout), json=request,
+                                       timeout=sjtu_model.proxy_timeout(timeout))
         else:
             response = _AI_CLIENT.post(url, headers={"Authorization": f"Bearer {key}"}, json=request, timeout=timeout)
         response.raise_for_status()
@@ -635,8 +664,10 @@ def _call_llm(text: str, cfg: dict, key: str, base_url: str, model: str, *,
                 raise ValueError("summary too short")
             return out
         except Exception as exc:
+            if sjtu_model.proxy_enabled() or sjtu_model.broker_path():
+                if isinstance(exc, (httpx.RequestError, httpx.HTTPStatusError)):
+                    raise
             last = exc
-            import time
             time.sleep(2 * (attempt + 1))
     raise last
 

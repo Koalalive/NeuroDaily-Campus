@@ -8,23 +8,31 @@ from .ui_theme import UI_CSS, workspace_css
 
 _COPY = {
     "zh": {"settings": "设置", "dashboard": "最新日报", "history": "运行历史", "run": "开始检索",
-           "report": "日报", "task": "任务", "billing": "API 账单", "archive": "历史条目检索", "agent": "检索配置优化工作台", "close": "关闭", "tabs": "工作区标签页", "logout": "退出登录"},
+           "report": "日报", "task": "任务", "billing": "API 账单", "archive": "历史条目检索", "agent": "检索配置优化工作台", "close": "关闭", "tabs": "工作区标签页", "logout": "退出登录", "password": "修改密码"},
     "en": {"settings": "Settings", "dashboard": "Latest report", "history": "Run history", "run": "Run search",
-           "report": "Report", "task": "Task", "billing": "API billing", "archive": "Research archive", "agent": "Search Configuration Optimization", "close": "Close", "tabs": "Workspace tabs", "logout": "Sign out"},
+           "report": "Report", "task": "Task", "billing": "API billing", "archive": "Research archive", "agent": "Search Configuration Optimization", "close": "Close", "tabs": "Workspace tabs", "logout": "Sign out", "password": "Change password"},
     "ru": {"settings": "Настройки", "dashboard": "Последний отчёт", "history": "История запусков", "run": "Поиск",
-           "report": "Отчёт", "task": "Задача", "billing": "Расходы API", "archive": "Поиск по архиву", "agent": "Оптимизация настроек поиска", "close": "Закрыть", "tabs": "Вкладки", "logout": "Выйти"},
+           "report": "Отчёт", "task": "Задача", "billing": "Расходы API", "archive": "Поиск по архиву", "agent": "Оптимизация настроек поиска", "close": "Закрыть", "tabs": "Вкладки", "logout": "Выйти", "password": "Сменить пароль"},
 }
+for _language, _label in (("zh", "检索配置助手"), ("en", "Search Configuration Assistant"),
+                          ("ru", "Помощник по настройке поиска")):
+    _COPY[_language]["assistant"] = _label
 
 
-def render_workspace(language: str, after: int, latest_date: str = "", *, campus: bool = False) -> str:
+def render_workspace(language: str, after: int, latest_date: str = "", *, campus: bool = False,
+                     password_change: bool = False, assistant: bool = False) -> str:
     tabs = '<div id="tabs" role="tablist"></div>'
     if campus:
-        tabs = '<div id="workspace-bar">' + tabs + '<button id="workspace-logout" type="button"></button></div>'
+        label = _COPY[language]["password"]
+        password_link = f'<a id="workspace-password" href="/auth/password">{label}</a>' if password_change else ""
+        tabs = ('<div id="workspace-bar">' + tabs + password_link
+                + '<button id="workspace-logout" type="button"></button></div>')
     return (_PAGE.replace("<style>", "<style>" + UI_CSS, 1)
             .replace("__LANG__", language)
             .replace("__COPY__", json.dumps(_COPY, ensure_ascii=False))
             .replace("__AFTER__", str(after))
             .replace("__CAMPUS__", json.dumps(campus))
+            .replace("__ASSISTANT__", json.dumps(assistant))
             .replace("__TAB_BAR__", tabs)
             .replace("__LATEST_DATE__", json.dumps(latest_date)))
 
@@ -47,6 +55,7 @@ button:hover{background:#33333a}button:focus-visible{outline:2px solid #67dafa;o
 html,body{height:100%;overflow:hidden}
 #tabs{display:flex;overflow-x:auto;flex-shrink:0;min-height:41px;padding:5px 8px 0;gap:3px;border-bottom:1px solid #333338;background:#111114}
 #workspace-bar{display:flex;align-items:center}#workspace-bar #tabs{flex:1;min-width:0}#workspace-logout{margin:4px 8px}
+#workspace-password{color:inherit;white-space:nowrap;padding:6px 9px}
 .tab{display:flex;align-items:center;gap:2px;border-bottom:2px solid transparent}.tab:has([aria-selected=true]){border-color:#67dafa;background:#23232a}
 .tab button{background:transparent;border:0;padding:5px 8px}.tab button:hover{background:#34343c}.tab .close{font-size:16px;color:#adadb9}
 #panes{flex:1;min-height:0}iframe{border:0;width:100%;height:100%;background:#0b0b0c}iframe[hidden]{display:none}
@@ -56,6 +65,7 @@ __TAB_BAR__<main id="panes"></main>
 (() => {
   const translations = __COPY__;
   const campus = __CAMPUS__;
+  const assistant = __ASSISTANT__;
   const latestPath = campus ? '/report/latest' : '/';
   let language = document.documentElement.lang;
   let scanAfter = __AFTER__;
@@ -68,7 +78,9 @@ __TAB_BAR__<main id="panes"></main>
   const tablist = document.getElementById('tabs');
   const panes = document.getElementById('panes');
   const logout = document.getElementById('workspace-logout');
+  const password = document.getElementById('workspace-password');
   const pinned = [latestPath, '/history', '/run', '/settings', '/agent'];
+  if (assistant) pinned.push('/assistant');
   let knownCampusReports;
   let campusRunning = false;
   const word = key => translations[language][key];
@@ -82,7 +94,8 @@ __TAB_BAR__<main id="panes"></main>
       year: 'numeric', month: '2-digit', day: '2-digit'}).format(time);
   }
   const route = url => url.origin === location.origin &&
-    /^(\/|\/settings|\/billing|\/archive|\/agent|\/run|\/history(?:\/compare|\/\d+(?:\/report)?)?|\/report\/latest|\/reports\/[^/]+)$/.test(url.pathname);
+    ((assistant && url.pathname === '/assistant') ||
+     /^(\/|\/settings|\/billing|\/archive|\/agent|\/run|\/history(?:\/compare|\/\d+(?:\/report)?)?|\/report\/latest|\/reports\/[^/]+)$/.test(url.pathname));
 
   function title(path) {
     const pathname = localUrl(path).pathname;
@@ -90,6 +103,7 @@ __TAB_BAR__<main id="panes"></main>
     if (pathname === '/billing') return word('billing');
     if (pathname === '/archive') return word('archive');
     if (pathname === '/agent') return word('agent');
+    if (pathname === '/assistant') return word('assistant');
     if (pathname === '/run') return word('run');
     if (pathname === '/history' || pathname === '/history/compare') return word('history');
     const run = pathname.match(/^\/history\/(\d+)(\/report)?$/);
@@ -100,6 +114,7 @@ __TAB_BAR__<main id="panes"></main>
   function labels() {
     tablist.setAttribute('aria-label', word('tabs'));
     if (logout) logout.textContent = word('logout');
+    if (password) password.textContent = word('password');
     tabs.forEach(tab => {
       tab.button.textContent = [tab.date, title(tab.path)].filter(Boolean).join(' · ');
       tab.iframe.title = tab.button.textContent;
@@ -159,7 +174,7 @@ __TAB_BAR__<main id="panes"></main>
   function openTab(path, select = true) {
     const url = localUrl(path);
     const context = url.pathname === '/agent' ? agentContext(url) : null;
-    if (url.pathname === '/agent') path = '/agent';
+    if (url.pathname === '/agent' || url.pathname === '/assistant') path = url.pathname;
     const existing = tabs.find(tab => tab.path === path);
     if (existing) {
       if (context) existing.agentContext = context;
@@ -302,15 +317,21 @@ __TAB_BAR__<main id="panes"></main>
         const response = await fetch('/api/reports', {cache: 'no-store'});
         if (response.status === 401) window.location.assign('/');
         if (!response.ok) return;
-        const {reports, running, queued} = await response.json();
+        const {reports, running, queued, latest_report, search} = await response.json();
         const finished = campusRunning && !running && !queued;
         campusRunning = running || queued;
         if (knownCampusReports) {
           const added = reports.filter(filename => !knownCampusReports.has(filename)).reverse();
           for (const filename of added) openTab('/reports/' + encodeURIComponent(filename), selected?.path === '/run');
           if (added.length || finished) tabs.filter(tab => tab.iframe.hasAttribute('src') &&
-            (tab.path === latestPath || tab.path === '/history' || (finished && reports[0] &&
-             tab.path === '/reports/' + encodeURIComponent(reports[0])))).forEach(refresh);
+            (tab.path === latestPath || tab.path === '/history' || (finished && search?.report_ready &&
+             tab.path === search.report_url))).forEach(refresh);
+        }
+        const latestTab = tabs.find(tab => tab.path === latestPath);
+        const date = latest_report ? campusReportDate('/reports/' + latest_report) : '';
+        if (latestTab && latestTab.date !== date) {
+          latestTab.date = date;
+          labels();
         }
         knownCampusReports = new Set(reports);
         return;
@@ -339,6 +360,11 @@ __TAB_BAR__<main id="panes"></main>
     activate(tabs[index]);
     tabs[index].button.focus();
   });
+  window.ndCanApplyWorkspaceConfig = () => {
+    const settings = tabs.find(tab => tab.path === '/settings')?.iframe.contentWindow;
+    return !settings?.ndCanUpdateSearch || settings.ndCanUpdateSearch();
+  };
+  if (assistant) window.ndCanApplyAssistantPreset = window.ndCanApplyWorkspaceConfig;
   window.addEventListener('message', event => {
     if (event.origin !== location.origin || !tabs.some(tab => tab.iframe.contentWindow === event.source)) return;
     const data = event.data;
@@ -357,6 +383,19 @@ __TAB_BAR__<main id="panes"></main>
       const settings = tabs.find(tab => tab.path === '/settings')?.iframe.contentWindow;
       settings?.ndRefreshSearchSettings?.().catch(() => {});
     }
+    if (assistant && data?.type === 'nd-assistant-preset-applied' &&
+        tabs.some(tab => tab.path === '/assistant' && tab.iframe.contentWindow === event.source)) {
+      const settings = tabs.find(tab => tab.path === '/settings');
+      const frame = settings.iframe;
+      const reveal = () => frame.contentDocument?.getElementById('research_presets')?.scrollIntoView({block: 'center'});
+      if (frame.contentWindow?.ndRefreshSearchSettings) {
+        activate(settings);
+        frame.contentWindow.ndRefreshSearchSettings().then(reveal).catch(() => {});
+      } else {
+        frame.addEventListener('load', reveal, {once: true});
+        activate(settings);
+      }
+    }
     if (data?.type === 'nd-agent-clear-context' &&
         tabs.some(tab => tab.path === '/agent' && tab.iframe.contentWindow === event.source)) {
       tabs.find(tab => tab.path === '/agent').agentContext = null;
@@ -367,7 +406,8 @@ __TAB_BAR__<main id="panes"></main>
     if (response.ok) window.location.assign('/');
   });
   pinned.forEach(path => openTab(path, false));
-  openTab('/settings');
+  if (assistant && new URLSearchParams(location.search).get('tab') !== 'settings') openTab('/assistant');
+  else openTab('/settings');
   checkTasks();
   setInterval(checkTasks, 2000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkTasks(); });

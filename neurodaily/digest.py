@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from html import escape
 
-from .config import Config, DEFAULT_CONFIG, revision_for
+from .config import Config, DEFAULT_CONFIG, DEFAULT_WINDOW_HOURS, revision_for
 from .models import Item, tag_items
 from .records import merge_records
 from .search import compile_scoped_search, compile_search
@@ -106,24 +106,30 @@ def _preview_source(config: Config, name: str) -> bool:
 def _windows(config: Config, mode: str) -> tuple[dict, int]:
     win = config.windows
 
-    def hours(key, default):
+    def hours(key, default=DEFAULT_WINDOW_HOURS):
         try:
             return max(1, int(win.get(key, default)))
         except (ValueError, TypeError):
             return default
 
     daily = mode == "daily"
+    other = hours("other_lookback_hours")
+    if "other_lookback_hours" not in win and "other_lookback_days" in win:
+        try:
+            other = max(1, int(win["other_lookback_days"])) * 24
+        except (ValueError, TypeError):
+            pass
     return {
-        "paper": hours("daily_paper_hours" if daily else "manual_paper_hours", 36 if daily else 240),
-        "trial": hours("daily_trials_hours" if daily else "trials_hours", 36 if daily else 168),
-        "conference": hours("trials_hours", 168),
-        "funding": hours("funding_hours", 36),
-        "industry": hours("funding_hours", 36),
-        "drug": hours("news_hours", 36),
-        "device": hours("news_hours", 36),
-        "news": hours("news_hours", 36),
-        "policy": hours("news_hours", 36),
-    }, hours("other_lookback_days", 7) * 24
+        "paper": hours("daily_paper_hours" if daily else "manual_paper_hours"),
+        "trial": hours("daily_trials_hours" if daily else "trials_hours"),
+        "conference": hours("trials_hours"),
+        "funding": hours("funding_hours"),
+        "industry": hours("funding_hours"),
+        "drug": hours("news_hours"),
+        "device": hours("news_hours"),
+        "news": hours("news_hours"),
+        "policy": hours("news_hours"),
+    }, other
 
 
 def _candidate_config(config, windows, other, *, preview=False, fallback=False, date_range=None, as_of=None):
@@ -299,9 +305,11 @@ def preview_search(config: Config, *, source_seconds: int | None = None) -> dict
     plan = compile_search(config.search, config.journals)
     scoped = compile_scoped_search(config.search)
     windows, other = _windows(config, "manual")
-    candidates = _candidate_config(config, windows, other, preview=True, date_range=plan.date_range)
+    as_of = datetime.now().astimezone()
+    candidates = _candidate_config(config, windows, other, preview=True, date_range=plan.date_range, as_of=as_of)
     deadline = time.monotonic() + source_seconds if source_seconds is not None else None
-    items, sources = _fetch_sources(candidates, plan, windows, other, scoped=scoped, preview=True, deadline=deadline)
+    items, sources = _fetch_sources(candidates, plan, windows, other, scoped=scoped, preview=True,
+                                    deadline=deadline, as_of=as_of)
     counts = {"match": 0, "unknown": 0, "miss": 0}
     by_kind = {}
     for item in merge_records(items):
@@ -338,7 +346,9 @@ def run(config: Config | None = None, logger=None, check_duplicate: bool = True,
     and record the run into search_history."""
     config = config or DEFAULT_CONFIG()
     fingerprint = hist.compute_fingerprint(config, mode=mode)
-    started_at = datetime.now().isoformat()
+    started = datetime.now()
+    started_at = started.isoformat()
+    window_end = as_of if as_of is not None else started.astimezone()
 
     # Duplicate check: refuse to re-run the same query config within the window.
     if check_duplicate and not force:
@@ -371,14 +381,14 @@ def run(config: Config | None = None, logger=None, check_duplicate: bool = True,
         return _fetch_sources(candidates, plan, windows, other, scoped=scoped, logger=logger,
                               progress=progress, cached=(cached or {}).get(pass_name),
                               checkpoint=save if checkpoint else None, check_cancelled=check_cancelled,
-                              as_of=as_of, deadline=deadline)
+                              as_of=window_end, deadline=deadline)
 
-    candidates = _candidate_config(config, windows, other, date_range=plan.date_range, as_of=as_of)
+    candidates = _candidate_config(config, windows, other, date_range=plan.date_range, as_of=window_end)
     items, health = fetch("primary", candidates)
     if (not items and health and not plan.active
             and all(row["status"] == "empty" for row in health)
             and any(row["lookback_days"] < 7 for row in health)):
-        candidates = _candidate_config(config, windows, other, fallback=True, as_of=as_of)
+        candidates = _candidate_config(config, windows, other, fallback=True, as_of=window_end)
         items, health = fetch("fallback", candidates)
     errors = [
         f'{row["source"]}: {row.get("error") or ", ".join(row.get("request_errors", [])) or row["status"]}'
@@ -453,7 +463,6 @@ def run(config: Config | None = None, logger=None, check_duplicate: bool = True,
         on_this_day = []
 
     generated = datetime.now()
-    window_end = as_of or generated
     paper_hours = int(windows.get("paper", 0) or 0)
     search_window = {
         "mode": mode,
@@ -495,7 +504,7 @@ def snapshot(result: DigestResult, mode: str) -> dict:
                                 profile_revision=result.profile_revision or revision_for(result.config))
 
 
-def _filter_by_windows(items: list[Item], hours_by_kind: dict, other_hours: int = 7 * 24,
+def _filter_by_windows(items: list[Item], hours_by_kind: dict, other_hours: int = DEFAULT_WINDOW_HOURS,
                        *, keep_dated_papers: bool = False, as_of: datetime | None = None) -> list[Item]:
     """Keep each kind within its own window; undated items are kept."""
     now = as_of or datetime.now()

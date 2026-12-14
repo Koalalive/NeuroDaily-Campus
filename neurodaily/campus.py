@@ -17,21 +17,23 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 from typing import Literal
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from jinja2 import Environment, PackageLoader, select_autoescape
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from . import api_billing, app_settings, campus_sandbox, campus_schedule, config_revisions, sjtu_model
-from .campus_accounts import Accounts, AuthenticationBusy, AuthGate, PASSWORD_MAX, PASSWORD_MIN, USERNAME
+from .assistant_review import compare_trial, review_changes
+from .campus_accounts import Accounts, AuthenticationBusy, AuthGate, PASSWORD_MAX, PASSWORD_MIN, SESSION_SECONDS, USERNAME
 from .campus_config import clean_configuration, require_discovery_source, workspace_config
 from .campus_optimization import CampusOptimizer
 from .campus_queue import SearchQueue
@@ -47,8 +49,8 @@ from .optimization_api import router as optimization_router
 from .optimization_ui import render_agent
 from .presets import research_presets
 from .profile_exchange import export_profile, import_profile, restore_research_config
-from .report_feedback import attach_controls, router as feedback_router
-from .report_security import protect_report
+from .report_feedback import report_controls, router as feedback_router
+from .report_security import prepare_report, render_prepared_report
 from .run_page import render_run_page
 from .search import compile_search
 from .search_lint import lint_config
@@ -76,7 +78,9 @@ CAMPUS_ASSETS = Path(__file__).parent / "static" / "campus"
 LOG = logging.getLogger(__name__)
 AUTH_LOG = logging.getLogger("uvicorn.error")
 SEARCH_WORKERS = 2
+OPTIMIZATION_WORKERS = 2
 SEARCH_PENDING = 100
+REPORT_CACHE_INPUT_LIMIT = 20 * 1024**2
 
 
 class CampusSettingsInput(BaseModel):
@@ -107,9 +111,23 @@ class CampusSettings(CampusSettingsInput):
     paused: bool = False
 
 
+class StoredCampusSettings(CampusSettings):
+    personal_presets: dict[str, dict] = Field(default_factory=dict)
+
+
 class RunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     demo: bool = False
+
+
+class AssistantDraftReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class AssistantDraftApply(AssistantDraftReview):
+    review: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    confirmed: list[str] = Field(max_length=100)
 
 
 class Preferences(BaseModel):
@@ -135,11 +153,15 @@ def _save_json(path: Path, value: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _settings(workspace: Path) -> CampusSettings:
+def _stored_settings(workspace: Path) -> StoredCampusSettings:
     path = workspace / "settings.json"
     if path.is_file():
-        return CampusSettings.model_validate_json(path.read_bytes())
-    return CampusSettings()
+        return StoredCampusSettings.model_validate_json(path.read_bytes())
+    return StoredCampusSettings()
+
+
+def _settings(workspace: Path) -> CampusSettings:
+    return CampusSettings.model_validate(_stored_settings(workspace).model_dump(exclude={"personal_presets"}))
 
 
 def _language(workspace: Path) -> str:
@@ -152,9 +174,13 @@ def _language(workspace: Path) -> str:
     return "zh"
 
 
-def _report_names(workspace: Path) -> list[str]:
+def _report_names(workspace: Path, *, limit: int | None = 50) -> list[str]:
     return sorted((p.name for p in (workspace / "output").glob("*.html")
-                   if REPORT_NAME.fullmatch(p.name)), reverse=True)[:50]
+                   if REPORT_NAME.fullmatch(p.name)), reverse=True)[:limit]
+
+
+def _latest_report_name(names: list[str]) -> str | None:
+    return next((name for name in names if not name.endswith("-demo.html")), names[0] if names else None)
 
 
 def _config_tag(config: dict) -> str:
@@ -274,6 +300,13 @@ async def _generate_report(workspace: Path, settings: CampusSettings, preset: di
                OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
     if sandbox_target and broker:
         env[sjtu_model.BROKER_ENV] = campus_sandbox.SANDBOX_SOCKET
+    elif not sandbox_target and sjtu_model.proxy_enabled():
+        env[sjtu_model.PROXY_ENV] = "1"
+        if directory := os.environ.get("CREDENTIALS_DIRECTORY"):
+            env["CREDENTIALS_DIRECTORY"] = directory
+        if WORKSPACE_NAME.fullmatch(workspace.name):
+            env[sjtu_model.QUEUE_OWNER_ENV] = workspace.name
+            env[sjtu_model.QUEUE_LANE_ENV] = "daily" if mode == "daily" else "interactive"
     elif not sandbox_target and (path := sjtu_model.key_path()):
         env[sjtu_model.KEY_FILE_ENV] = str(path)
     report_path = outputs / filename
@@ -282,7 +315,9 @@ async def _generate_report(workspace: Path, settings: CampusSettings, preset: di
     if demo:
         args.append("--demo")
     if sandbox_target:
-        args = campus_sandbox.report_command(args, workspace, broker)
+        geo_cache = (campus_sandbox.geography_cache(sandbox_target.parent.parent)
+                     if not demo and broker and config["output"].get("geo_enabled", True) else None)
+        args = campus_sandbox.report_command(args, workspace, broker, geo_cache=geo_cache)
     process = await asyncio.create_subprocess_exec(*args, env=env, stdin=asyncio.subprocess.DEVNULL,
                                                    stdout=asyncio.subprocess.DEVNULL,
                                                    stderr=asyncio.subprocess.DEVNULL)
@@ -341,9 +376,15 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if data_dir.stat().st_mode & 0o077:
         raise ValueError("校园数据目录只应对服务账号开放（chmod 700）")
-    model_key = sjtu_model.key_path()
-    model_queue = sjtu_model.RequestQueue.for_key(model_key) if model_key else None
-    accounts = Accounts(data_dir) if local_auth else None
+    use_model_proxy = sjtu_model.proxy_enabled()
+    assistant_socket = os.environ.get("NEURODAILY_ASSISTANT_SOCKET")
+    model_key = None if use_model_proxy else sjtu_model.key_path()
+    model_enabled = use_model_proxy or model_key is not None
+    model_status = sjtu_model.proxy_status if use_model_proxy else (
+        sjtu_model.RequestQueue.for_key(model_key).status if model_key else None
+    )
+    identities = Accounts(data_dir)
+    accounts = identities if local_auth else None
     invites = ReportInvites(data_dir)
     login_gate = AuthGate(3, 128)
     registration_gate = AuthGate(1, 64)
@@ -352,23 +393,41 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     session_cookie = SESSION_COOKIE if https else TUNNEL_SESSION_COOKIE
     share_cookie = SHARE_COOKIE if https else TUNNEL_SHARE_COOKIE
     callback = origin + "/auth/callback"
-    sessions = _ExpiringTokens(8 * 3600, 4096)
+    session_scope = hashlib.sha256(json.dumps(
+        [origin, local_auth, client_id, sorted(allowed_accounts) if allowed_accounts is not None else None],
+    ).encode()).hexdigest()
     share_sessions = _ExpiringTokens(8 * 3600, 4096)
     states = _ExpiringTokens(300, 256)
+    assistant_reviews = _ExpiringTokens(15 * 60, 256)
     jobs: dict[Path, tuple[SearchJob, asyncio.Task]] = {}
     pending: dict[Path, SearchJob] = {}
+    admissions: dict[Path, asyncio.Task] = {}
+    retiring: dict[Path, asyncio.Task] = {}
     queue_store = SearchQueue(data_dir)
     schedules: dict[Path, CampusSettings] = {}
     last_runs: dict[Path, DailyRun | None] = {}
     schedule_updated = asyncio.Event()
     optimization_updated = asyncio.Event()
     optimization_pending: dict[Path, None] = {}
+    optimization_jobs: dict[Path, asyncio.Task] = {}
+    optimization_retries: dict[Path, asyncio.TimerHandle] = {}
     optimization_stop = Event()
     optimization_loop = None
     preview_slot = asyncio.Semaphore(1)
+    model_gateway_slots = asyncio.Semaphore(16)
     stopping = False
-    broker_socket = None
     presets = dict(zip(("neuroscience", "oncology", "critical-care"), research_presets()))
+    report_cache_locks = tuple(Lock() for _ in range(8))
+
+    def prepare_owner_report(path: Path, language: str, controls: str):
+        html = path.read_text(encoding="utf-8")
+        if "</body>" in html:
+            return prepare_report(html.replace("</body>", controls + "</body>", 1), language, feedback=True)
+        return None
+
+    @lru_cache(maxsize=2)
+    def cached_owner_report(path: Path, _version: tuple[int, ...], language: str, controls: str):
+        return prepare_owner_report(path, language, controls)
 
     def read_status(workspace: Path) -> dict:
         try:
@@ -424,8 +483,8 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 "last_run": ({**last.model_dump(mode="json"), "status": last.state} if last else None)}
 
     def complete_job(workspace: Path, job: SearchJob, state: str, reason: str | None = None,
-                     *, evidence_ready: bool | None = None):
-        now = campus_schedule.campus_now()
+                     *, evidence_ready: bool | None = None, finished_at: datetime | None = None):
+        now = finished_at or campus_schedule.campus_now()
         attempt = None
         if job.daily:
             daily_state = "failed" if reason else state
@@ -441,7 +500,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 duration = max(0, round((now - datetime.fromisoformat(started_at)).total_seconds(), 1))
             except (TypeError, ValueError):
                 pass
-        outcome = {"filename": job.filename, "status": state, "reason": reason,
+        outcome = {"filename": job.filename, "status": state, "reason": reason, "started_at": started_at,
                    "finished_at": now.isoformat(), "automatic": bool(job.daily), "evidence_ready": evidence_ready,
                    "attempt": attempt.attempts if attempt else 1, "duration_seconds": duration,
                    "report_ready": report_state(report) is not None, "item_count": progress.get("item_count", "—"),
@@ -484,10 +543,17 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             if sandbox:
                 output = workspace / "output"
                 output.mkdir(exist_ok=True, mode=0o700)
-                with tempfile.TemporaryDirectory(prefix="worker-", dir=workspace) as work:
+                async with AsyncExitStack() as stack:
+                    work = stack.enter_context(tempfile.TemporaryDirectory(prefix="worker-", dir=workspace))
+                    broker = None
+                    if model_enabled and not job.demo:
+                        broker = await stack.enter_async_context(campus_sandbox.model_gateway(
+                            model_key, owner=workspace.name, lane="daily" if job.daily else "interactive",
+                            slots=model_gateway_slots,
+                        ))
                     await _generate_report(Path(work), job.settings, config, job.filename, demo=job.demo,
                                            sandbox_target=output / job.filename, mode=mode,
-                                           broker=None if job.demo else broker_socket, **overrides)
+                                           broker=broker, **overrides)
             else:
                 await _generate_report(workspace, job.settings, config, job.filename, demo=job.demo, mode=mode, **overrides)
             saved = report_state(report)
@@ -510,19 +576,63 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 except OSError:
                     LOG.warning("Could not finalize the partial campus report")
         finally:
-            if not stopping:
-                try:
-                    complete_job(workspace, job, state, reason, evidence_ready=evidence_ready)
-                except sqlite3.Error:
-                    LOG.exception("Could not record campus job completion")
-            jobs.pop(workspace, None)
-            start_jobs()
-            schedule_updated.set()
+            finished_at = campus_schedule.campus_now()
+            delay = 0.25
+            try:
+                while not stopping:
+                    try:
+                        await run_in_threadpool(complete_job, workspace, job, state, reason,
+                                                evidence_ready=evidence_ready, finished_at=finished_at)
+                        break
+                    except sqlite3.Error:
+                        if delay == 0.25:
+                            LOG.exception("Could not record campus job completion; retrying")
+                        await asyncio.sleep(delay)
+                        delay = min(delay * 2, 15)
+            finally:
+                jobs.pop(workspace, None)
+                start_jobs()
+                schedule_updated.set()
+
+    def workspace_busy(workspace: Path) -> bool:
+        return workspace in jobs or workspace in pending or workspace in admissions or workspace in retiring
+
+    def queue_full() -> bool:
+        return len(pending) + len(admissions) + len(retiring) >= SEARCH_PENDING
+
+    def daily_snapshot_current(workspace: Path, job: SearchJob) -> bool:
+        settings = schedules.get(workspace)
+        return settings is not None and settings.scheduled.enabled and not settings.paused and settings == job.settings
+
+    def retire_queued(workspace: Path, job: SearchJob) -> None:
+        async def remove():
+            delay = 0.25
+            try:
+                while not stopping:
+                    try:
+                        await run_in_threadpool(queue_store.finish, workspace.name, job.filename)
+                        return
+                    except sqlite3.Error:
+                        if delay == 0.25:
+                            LOG.warning("Could not remove outdated campus submission; retrying")
+                        await asyncio.sleep(delay)
+                        delay = min(delay * 2, 15)
+            finally:
+                retiring.pop(workspace, None)
+                schedule_updated.set()
+
+        pending.pop(workspace)
+        persist_status(workspace, "interrupted", job=job, reason="schedule_changed")
+        retiring[workspace] = asyncio.create_task(remove())
 
     def start_jobs():
         while not stopping and pending and len(jobs) < SEARCH_WORKERS:
             workspace = next(iter(pending))
-            job = pending.pop(workspace)
+            job = pending[workspace]
+            if job.daily and not daily_snapshot_current(workspace, job):
+                retire_queued(workspace, job)
+                continue
+            pending.pop(workspace)
             try:
                 progress_path(workspace / "output" / job.filename).unlink(missing_ok=True)
             except OSError:
@@ -531,22 +641,34 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                            finished_at=None, reason=None)
             jobs[workspace] = job, asyncio.create_task(generate(workspace, job))
 
-    def enqueue(workspace: Path, job: SearchJob) -> str:
-        queue_store.enqueue(workspace.name, job.filename, job.model_dump_json(), job.daily)
-        if job.daily:
-            last_runs[workspace] = job.daily
-        persist_status(workspace, "queued", job=job, started_at=None, finished_at=None, reason=None)
-        pending[workspace] = job
-        start_jobs()
-        return "running" if workspace in jobs else "queued"
+    async def enqueue(workspace: Path, job: SearchJob) -> str:
+        async def admit():
+            try:
+                await run_in_threadpool(queue_store.enqueue, workspace.name, job.filename,
+                                        job.model_dump_json(), job.daily)
+                if job.daily:
+                    last_runs[workspace] = job.daily
+                pending[workspace] = job
+                if job.daily and not daily_snapshot_current(workspace, job):
+                    retire_queued(workspace, job)
+                    return "interrupted"
+                persist_status(workspace, "queued", job=job, started_at=None, finished_at=None, reason=None)
+                start_jobs()
+                return "running" if workspace in jobs else "queued"
+            finally:
+                admissions.pop(workspace, None)
+
+        task = admissions[workspace] = asyncio.create_task(admit())
+        return await asyncio.shield(task)
 
     async def run_schedules():
         while True:
             current = campus_schedule.campus_now()
-            for workspace, settings in schedules.items():
-                if len(pending) >= SEARCH_PENDING:
+            for workspace in tuple(schedules):
+                if queue_full():
                     break
-                if settings.paused or not settings.scheduled.enabled or workspace in jobs or workspace in pending:
+                settings = schedules[workspace]
+                if settings.paused or not settings.scheduled.enabled or workspace_busy(workspace):
                     continue
                 last = last_daily_run(workspace)
                 slot = campus_schedule.next_slot(settings.scheduled, last, current)
@@ -557,7 +679,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                            if last and last.day == day
                            else DailyRun(day=day, filename=_report_filename(current)))
                 try:
-                    enqueue(workspace, SearchJob(settings=settings, filename=attempt.filename, daily=attempt))
+                    await enqueue(workspace, SearchJob(settings=settings, filename=attempt.filename, daily=attempt))
                 except sqlite3.Error:
                     LOG.warning("Could not persist campus scheduled submission")
             try:
@@ -596,21 +718,26 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 close_base_report(report)
                 complete_job(workspace, job, "partial" if saved else "failed",
                              "schedule_disabled" if not schedule_status(workspace)["enabled"] else "expired")
+            elif job.daily and not daily_snapshot_current(workspace, job):
+                if saved:
+                    close_base_report(report)
+                    complete_job(workspace, job, "partial", "schedule_changed")
+                else:
+                    queue_store.finish(owner, filename)
+                    persist_status(workspace, "interrupted", job=job, reason="schedule_changed")
             else:
                 pending[workspace] = job
                 persist_status(workspace, "queued", job=job, started_at=None, finished_at=None, reason=None)
 
     @asynccontextmanager
     async def lifespan(_app):
-        nonlocal stopping, broker_socket, optimization_loop
+        nonlocal stopping, optimization_loop
         async with AsyncExitStack() as stack:
             stopping = False
             optimization_loop = asyncio.get_running_loop()
             optimization_stop.clear()
             last_runs.clear()
             schedules.clear()
-            if sandbox and model_key:
-                broker_socket = await stack.enter_async_context(campus_sandbox.model_gateway(model_key))
             schedules.update(await run_in_threadpool(_saved_schedules, data_dir))
             await run_in_threadpool(recover_jobs)
             start_jobs()
@@ -628,6 +755,19 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 optimization.cancel()
                 scheduler.cancel()
                 await asyncio.gather(scheduler, optimization, return_exceptions=True)
+                for handle in optimization_retries.values():
+                    handle.cancel()
+                optimization_retries.clear()
+                if optimization_jobs:
+                    _, waiting = await asyncio.wait(tuple(optimization_jobs.values()), timeout=3)
+                    for task in waiting:
+                        task.cancel()
+                    await asyncio.gather(*waiting, return_exceptions=True)
+                await asyncio.gather(*admissions.values(), return_exceptions=True)
+                retiring_tasks = tuple(retiring.values())
+                for task in retiring_tasks:
+                    task.cancel()
+                await asyncio.gather(*retiring_tasks, return_exceptions=True)
                 pending.clear()
                 tasks = [task for _, task in jobs.values()]
                 for task in tasks:
@@ -659,28 +799,35 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             )
         return response
 
-    def workspace_for(request: Request) -> Path | None:
-        key = sessions.read(request.cookies.get(session_cookie, ""))
+    async def workspace_for(request: Request) -> Path | None:
+        key = await run_in_threadpool(identities.session_workspace, session_scope,
+                                      request.cookies.get(session_cookie, ""))
         return data_dir / key if key else None
 
     def auth_page(error: str = "", status_code: int = 200, *, register: bool = False,
-                  username: str = ""):
+                  username: str = "", mode: str = "", notice: str = ""):
         return HTMLResponse(TEMPLATES.get_template("campus.html.j2").render(
             local_auth=local_auth,
             password_min=PASSWORD_MIN, password_max=PASSWORD_MAX, auth_error=error,
-            register=register, username=username[:32]),
+            register=register, username=username[:32], mode=mode, notice=notice),
             status_code=status_code)
 
-    def open_session(request: Request, key: str):
+    async def open_session(request: Request, key: str, salt: bytes | None = None):
         (data_dir / key).mkdir(exist_ok=True, mode=0o700)
-        sessions.read(request.cookies.get(session_cookie, ""), consume=True)
+        try:
+            token = await run_in_threadpool(identities.issue_session, session_scope, key,
+                                            request.cookies.get(session_cookie, ""), salt)
+        except AuthenticationBusy as exc:
+            raise HTTPException(429, "登录数量已达上限，请稍后再试") from exc
+        if token is None:
+            raise HTTPException(401, "账号密码已更新，请重新登录")
         response = RedirectResponse("/", status_code=303)
-        response.set_cookie(session_cookie, sessions.issue(key), max_age=sessions.ttl,
+        response.set_cookie(session_cookie, token, max_age=SESSION_SECONDS,
                             secure=https, httponly=True, samesite="lax")
         return response
 
     async def require_workspace(request: Request) -> Path:
-        workspace = workspace_for(request)
+        workspace = await workspace_for(request)
         if workspace is None:
             raise HTTPException(401, "请先登录")
         return workspace
@@ -689,8 +836,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         with account_output(workspace / "output"):
             yield optimizer_for(workspace)
         if request.method == "POST" and (request.url.path.endswith("/messages") or "/runs/" in request.url.path):
-            optimization_pending[workspace] = None
-            optimization_updated.set()
+            queue_optimization(workspace)
 
     app.include_router(optimization_router(dependency=workspace_optimizer))
     app.include_router(feedback_router(dependency=workspace_optimizer, match_embedded_id=False, expected_origin=origin))
@@ -698,34 +844,162 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     @app.get("/", response_class=HTMLResponse)
     @app.get("/desktop", response_class=HTMLResponse)
     async def dashboard(request: Request):
-        workspace = workspace_for(request)
+        workspace = await workspace_for(request)
         if workspace is None:
             return auth_page()
-        names = _report_names(workspace)
-        date = _report_time(names[0]).date().isoformat() if names else ""
+        latest = _latest_report_name(_report_names(workspace, limit=None))
+        date = _report_time(latest).date().isoformat() if latest else ""
         language = _language(workspace)
-        return _workspace_page(render_workspace(language, 0, date, campus=True), language, themed=False)
+        return _workspace_page(render_workspace(language, 0, date, campus=True, password_change=local_auth,
+                                               assistant=bool(assistant_socket)),
+                               language, themed=False)
+
+    if assistant_socket:
+        async def assistant_request(request: Request, workspace: Path, path: str, *, stream=False, revision=None):
+            body = bytearray()
+            if revision is None:
+                async for chunk in request.stream():
+                    body.extend(chunk)
+                    if len(body) > 50 * 1024:
+                        raise HTTPException(413, "助手请求过大")
+            headers = {"X-NeuroDaily-Workspace": workspace.name}
+            for name in ("Content-Type", "If-Match", "X-NeuroDaily-Assistant"):
+                if value := request.headers.get(name):
+                    headers[name] = value
+            if revision is not None:
+                headers["If-Match"] = f'"{revision}"'
+            stack = AsyncExitStack()
+            try:
+                client = await stack.enter_async_context(httpx.AsyncClient(
+                    transport=httpx.AsyncHTTPTransport(uds=assistant_socket), timeout=230, trust_env=False,
+                ))
+                upstream = await stack.enter_async_context(client.stream(
+                    "GET" if revision is not None else request.method, "http://assistant" + path,
+                    headers=headers, content=bytes(body),
+                ))
+                response_headers = {name: upstream.headers[name]
+                                    for name in ("content-type", "content-disposition", "etag", "retry-after")
+                                    if name in upstream.headers}
+                if not stream or upstream.status_code != 200:
+                    content = await upstream.aread()
+                    await stack.aclose()
+                    return Response(content, status_code=upstream.status_code, headers=response_headers)
+            except httpx.HTTPError as exc:
+                await asyncio.shield(stack.aclose())
+                raise HTTPException(502, "检索配置助手暂不可用，请稍后重试。") from exc
+            except BaseException:
+                await asyncio.shield(stack.aclose())
+                raise
+
+            async def relay():
+                try:
+                    async for chunk in upstream.aiter_bytes():
+                        yield chunk
+                finally:
+                    await asyncio.shield(stack.aclose())
+
+            return StreamingResponse(relay(), headers={**response_headers, "X-Accel-Buffering": "no"},
+                                     background=BackgroundTask(stack.aclose))
+
+        @app.get("/assistant", response_class=HTMLResponse)
+        async def assistant_page(request: Request):
+            workspace = await workspace_for(request)
+            if workspace is None:
+                return RedirectResponse("/", status_code=303)
+            page = await assistant_request(request, workspace, "/assistant")
+            if page.status_code != 200:
+                raise HTTPException(502, "检索配置助手页面暂不可用。")
+            return _workspace_page(page.body.decode(), _language(workspace), framed=True, themed=False)
+
+        async def approved_draft(request, workspace, revision):
+            upstream = await assistant_request(request, workspace, "/assistant/api/export", revision=revision)
+            if upstream.status_code != 200:
+                raise HTTPException(upstream.status_code, "草案不可用或已更新，请重新审阅")
+            return json.loads(upstream.body)
+
+        @app.post("/assistant/api/apply-review")
+        async def assistant_apply_review(draft: AssistantDraftReview, request: Request,
+                                         workspace: Path = Depends(require_workspace)):
+            document = await approved_draft(request, workspace, draft.revision)
+            current = get_config(workspace)
+            version = _config_tag(current)
+            before = Config.from_dict(current)
+            try:
+                proposed, _ = import_profile(document, before)
+                data = proposed.to_dict()
+                after = Config.from_dict({**data, **clean_configuration(data)})
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            review = review_changes(export_profile(before), export_profile(after))
+            trial = None
+            if review["required"]:
+                if preview_slot.locked():
+                    raise HTTPException(429, "搜索试跑正忙，请稍后重试", headers={"Retry-After": "5"})
+                async with preview_slot:
+                    trial = await run_in_threadpool(compare_trial, before, after, campus_schedule.campus_now())
+                if trial["incomplete"]:
+                    review["required"].append("trial_coverage")
+            if version != _config_tag(get_config(workspace)):
+                raise HTTPException(409, "设置已变化，请重新审阅")
+            token = assistant_reviews.issue(json.dumps([workspace.name, version, draft.revision, review["required"]]))
+            return {**review, "review": token, "version": version, "trial": trial, "revision": draft.revision}
+
+        @app.post("/assistant/api/apply")
+        async def assistant_apply(draft: AssistantDraftApply, request: Request,
+                                  workspace: Path = Depends(require_workspace)):
+            if not (review := assistant_reviews.read(draft.review)):
+                raise HTTPException(409, "审阅已过期，请重新查看差异")
+            owner, version, revision, required = json.loads(review)
+            if owner != workspace.name or revision != draft.revision or version != request.headers.get("If-Match"):
+                raise HTTPException(409, "草案或设置版本已变化，请重新审阅")
+            if len(draft.confirmed) != len(required) or set(required) != set(draft.confirmed):
+                raise HTTPException(422, "请逐项确认需要复核的改动")
+            document = await approved_draft(request, workspace, draft.revision)
+            current = get_config(workspace)
+            if version != _config_tag(current) or not assistant_reviews.read(draft.review, consume=True):
+                raise HTTPException(409, "设置已变化，请重新审阅")
+            try:
+                imported, summary = import_profile(document, Config.from_dict(current))
+                updated = put_config(workspace, imported.to_dict(), origin="import", save_preset=True)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            return JSONResponse({"ok": True, "applied": True, "summary": summary},
+                                headers={"ETag": _config_tag(updated)})
+
+        @app.api_route("/assistant/api/{path:path}", methods=["GET", "POST"])
+        async def assistant_api(path: str, request: Request, workspace: Path = Depends(require_workspace)):
+            reads = {"app.js", "draft", "export", "session/current", "generation", "draft/proposal/export"}
+            writes = {"end", "session", "draft/check/topic", "draft/check/scholar", "generation", "generation/cancel",
+                      "draft/proposal/approve", "draft/proposal/discard"}
+            stream = request.method == "POST" and re.fullmatch(r"session/[A-Za-z0-9_-]{32}/stream", path) is not None
+            if request.method == "GET":
+                allowed = path in reads
+            else:
+                allowed = path in writes or stream
+            if not allowed:
+                raise HTTPException(404, "未找到助手接口")
+            return await assistant_request(request, workspace, "/assistant/api/" + path, stream=stream)
 
     @app.get("/settings", response_class=HTMLResponse)
     async def settings_page(request: Request):
-        workspace = workspace_for(request)
+        workspace = await workspace_for(request)
         if workspace is None:
             return RedirectResponse("/", status_code=303)
         return _workspace_page(render_settings(campus=True), _language(workspace), framed=True)
 
     @app.get("/run", response_class=HTMLResponse)
     async def run_page(request: Request):
-        workspace = workspace_for(request)
+        workspace = await workspace_for(request)
         if workspace is None:
             return RedirectResponse("/", status_code=303)
         return _workspace_page(render_run_page(campus=True), _language(workspace), framed=True)
 
     @app.get("/agent", response_class=HTMLResponse)
     async def agent_page(request: Request):
-        workspace = workspace_for(request)
+        workspace = await workspace_for(request)
         if workspace is None:
             return RedirectResponse("/", status_code=303)
-        return _workspace_page(render_agent(campus=True), _language(workspace), framed=True)
+        return _workspace_page(render_agent(campus=True, assistant=bool(assistant_socket)), _language(workspace), framed=True)
 
     @app.get("/api/billing")
     def billing(days: int = Query(30, ge=1, le=3650), limit: int = Query(50, ge=1, le=250),
@@ -740,7 +1014,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
 
     @app.get("/history", response_class=HTMLResponse)
     async def history_page(request: Request):
-        workspace = workspace_for(request)
+        workspace = await workspace_for(request)
         if workspace is None:
             return RedirectResponse("/", status_code=303)
         names = set(_report_names(workspace))
@@ -769,11 +1043,11 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
 
     @app.get("/runs", response_class=HTMLResponse)
     async def runs_page(request: Request):
-        return RedirectResponse("/history" if workspace_for(request) else "/", status_code=303)
+        return RedirectResponse("/history" if await workspace_for(request) else "/", status_code=303)
 
     @app.get("/auth/register", response_class=HTMLResponse)
     async def registration_page(request: Request):
-        if not local_auth or workspace_for(request) is not None:
+        if not local_auth or await workspace_for(request) is not None:
             return RedirectResponse("/", status_code=303)
         return auth_page(register=True)
 
@@ -811,9 +1085,25 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         if allowed_accounts is not None and account not in allowed_accounts:
             raise HTTPException(403, "此账号尚未加入试点")
         key = hashlib.sha256(json.dumps([AUTHORITY, identifier.casefold(), account]).encode()).hexdigest()
-        response = open_session(request, key)
+        response = await open_session(request, key)
         response.delete_cookie(STATE_COOKIE, secure=True, httponly=True, samesite="lax")
         return response
+
+    async def auth_form(request: Request, *fields: str) -> list[str]:
+        if request.headers.get("content-type", "").split(";", 1)[0].lower() != (
+                "application/x-www-form-urlencoded"):
+            raise HTTPException(415, "请通过登录页面提交")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 4096:
+                raise ValueError("表单过长")
+            body.extend(chunk)
+        form = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=len(fields), errors="strict")
+        values = []
+        for name in fields:
+            value, = form[name]
+            values.append(value)
+        return values
 
     @app.post("/auth/login")
     @app.post("/auth/register")
@@ -821,16 +1111,8 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         if accounts is None:
             raise HTTPException(404, "当前使用 jAccount 登录")
         register = request.url.path == "/auth/register"
-        if request.headers.get("content-type", "").split(";", 1)[0].lower() != (
-                "application/x-www-form-urlencoded"):
-            raise HTTPException(415, "请通过登录页面提交")
-        body = await request.body()
         try:
-            if len(body) > 4096:
-                raise ValueError
-            form = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=2, errors="strict")
-            username, = form["username"]
-            password, = form["password"]
+            username, password = await auth_form(request, "username", "password")
             username = username.strip()
         except (KeyError, ValueError):
             return auth_page("请填写用户名和密码", 400, register=register)
@@ -845,7 +1127,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         event = "register" if register else "login"
         fingerprint = hmac.digest(audit_key, username.lower().encode(), "sha256").hex()[:16]
         try:
-            key = await gate.check(action, username.lower(), password)
+            verified = await gate.check(action, username.lower(), password)
         except AuthenticationBusy:
             now = monotonic()
             if now - last_throttled.get(event, float("-inf")) >= 10:
@@ -854,15 +1136,71 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             response = auth_page("请求较多，请稍后重试", 429, register=register, username=username)
             response.headers["Retry-After"] = "30"
             return response
-        AUTH_LOG.info("campus auth %s %s account=%s", event, "success" if key else "denied", fingerprint)
-        if not key:
+        AUTH_LOG.info("campus auth %s %s account=%s", event, "success" if verified else "denied", fingerprint)
+        if not verified:
             return auth_page("用户名不可用" if register else "用户名或密码错误",
                                   409 if register else 401, register=register, username=username)
-        return open_session(request, key)
+        return await open_session(request, verified.workspace, verified.salt)
+
+    @app.get("/auth/password", response_class=HTMLResponse)
+    async def password_page(request: Request):
+        if accounts is None:
+            raise HTTPException(404)
+        if await workspace_for(request) is None:
+            return RedirectResponse("/", status_code=303)
+        return auth_page(mode="change")
+
+    @app.get("/auth/reset", response_class=HTMLResponse)
+    async def reset_page():
+        if accounts is None:
+            raise HTTPException(404)
+        return auth_page(mode="reset")
+
+    def password_updated():
+        response = auth_page(notice="密码已更新，请使用新密码登录。")
+        response.delete_cookie(session_cookie, secure=https, httponly=True, samesite="lax")
+        return response
+
+    @app.post("/auth/password")
+    async def update_password(request: Request, workspace: Path = Depends(require_workspace)):
+        if accounts is None:
+            raise HTTPException(404)
+        try:
+            current, replacement = await auth_form(request, "current_password", "new_password")
+            if not all(PASSWORD_MIN <= len(value) <= PASSWORD_MAX for value in (current, replacement)):
+                raise ValueError
+        except (KeyError, ValueError):
+            return auth_page("请填写当前密码和符合长度要求的新密码", 400, mode="change")
+        try:
+            changed = await login_gate.check(accounts.change_password, workspace.name, current, replacement)
+        except AuthenticationBusy:
+            return auth_page("请求较多，请稍后重试", 429, mode="change")
+        return password_updated() if changed else auth_page("当前密码不正确或已被更新", 400, mode="change")
+
+    @app.post("/auth/reset")
+    async def reset_password(request: Request):
+        if accounts is None:
+            raise HTTPException(404)
+        username = ""
+        try:
+            username, code, replacement = await auth_form(request, "username", "code", "new_password")
+            username = username.strip()
+            if (not username.isascii() or not USERNAME.fullmatch(username.lower())
+                    or not PASSWORD_MIN <= len(replacement) <= PASSWORD_MAX):
+                raise ValueError
+        except (KeyError, ValueError):
+            return auth_page("请填写用户名、重置码和符合长度要求的新密码", 400, mode="reset", username=username)
+        try:
+            changed = await login_gate.check(accounts.reset_password, username.lower(), code, replacement)
+        except AuthenticationBusy:
+            return auth_page("请求较多，请稍后重试", 429, mode="reset", username=username)
+        if not changed:
+            return auth_page("用户名或重置码无效，重置码可能已过期", 400, mode="reset", username=username)
+        return password_updated()
 
     @app.post("/auth/logout")
     async def logout(request: Request):
-        sessions.read(request.cookies.get(session_cookie, ""), consume=True)
+        await run_in_threadpool(identities.revoke_session, session_scope, request.cookies.get(session_cookie, ""))
         response = RedirectResponse("/", status_code=303)
         response.delete_cookie(session_cookie, secure=https, httponly=True, samesite="lax")
         return response
@@ -873,40 +1211,81 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
 
     @lru_cache(maxsize=128)
     def optimizer_for(workspace: Path):
-        return CampusOptimizer(workspace, get_config, commit_optimization)
+        return CampusOptimizer(workspace, get_config, commit_optimization, effective_optimization)
+
+    def optimization_settings(workspace, config, *, origin):
+        if origin == "optimization_rollback":
+            old = _settings(workspace)
+            preset_only = old.model_copy(update={"configuration": None})
+            restored = workspace_config(preset_only, presets[old.preset]["config"])
+            if Config.from_dict(restored).version() == config.version():
+                return preset_only
+        return validated_config_settings(workspace, config.to_dict())
+
+    def effective_optimization(workspace, config, *, origin):
+        settings = optimization_settings(workspace, config, origin=origin)
+        return Config.from_dict(workspace_config(settings, presets[settings.preset]["config"]))
 
     def commit_optimization(workspace, config, *, expected_version, origin, provenance):
         async def commit():
             if Config.from_dict(get_config(workspace)).version() != expected_version:
                 raise ConfigurationChanged("当前检索配置已改变，请重新试跑。")
-            put_config(workspace, config.to_dict(), origin=origin, provenance=provenance)
+            settings = optimization_settings(workspace, config, origin=origin)
+            update_settings(workspace, settings, origin=origin, provenance=provenance)
 
         if optimization_loop is None or optimization_stop.is_set():
             raise RuntimeError("校园优化服务正在停止")
         asyncio.run_coroutine_threadsafe(commit(), optimization_loop).result(timeout=15)
 
     def tick_optimization(workspace):
-        with account_output(workspace / "output"):
+        with account_output(workspace / "output"), sjtu_model.model_identity(workspace.name):
             engine = optimizer_for(workspace)
             if engine.store.path.exists():
-                engine.tick(optimization_stop)
+                return engine.tick(optimization_stop)
+
+    def queue_optimization(workspace):
+        retry = optimization_retries.pop(workspace, None)
+        if retry:
+            retry.cancel()
+        optimization_pending[workspace] = None
+        optimization_updated.set()
+
+    async def process_optimization(workspace):
+        try:
+            delay = await run_in_threadpool(tick_optimization, workspace)
+            if delay is not None and not stopping and workspace not in optimization_pending:
+                optimization_retries[workspace] = asyncio.get_running_loop().call_later(
+                    delay, queue_optimization, workspace,
+                )
+        except Exception as exc:
+            LOG.warning("Campus optimisation task failed (%s)", type(exc).__name__)
+        finally:
+            optimization_jobs.pop(workspace, None)
+            optimization_updated.set()
 
     async def run_optimization():
         while True:
-            if not optimization_pending:
-                optimization_updated.clear()
-                await optimization_updated.wait()
-            workspace = next(iter(optimization_pending))
-            optimization_pending.pop(workspace)
-            try:
-                await run_in_threadpool(tick_optimization, workspace)
-            except Exception as exc:
-                LOG.warning("Campus optimisation task failed (%s)", type(exc).__name__)
+            optimization_updated.clear()
+            for workspace in tuple(optimization_pending):
+                if len(optimization_jobs) >= OPTIMIZATION_WORKERS:
+                    break
+                if workspace in optimization_jobs:
+                    continue
+                optimization_pending.pop(workspace)
+                optimization_jobs[workspace] = asyncio.create_task(process_optimization(workspace))
+            await optimization_updated.wait()
 
-    def update_settings(workspace: Path, settings: CampusSettings, *, origin="settings", provenance=None) -> None:
+    def update_settings(workspace: Path, settings: CampusSettings, *, origin="settings", provenance=None,
+                        personal_preset: dict | None = None) -> None:
         revision_dir = workspace / "output"
         previous = Config.from_dict(get_config(workspace))
-        _save_json(workspace / "settings.json", settings.model_dump())
+        stored = _stored_settings(workspace)
+        if personal_preset is not None:
+            stored.personal_presets[personal_preset["profile"]] = personal_preset
+        payload = settings.model_dump()
+        if stored.personal_presets:
+            payload["personal_presets"] = stored.personal_presets
+        _save_json(workspace / "settings.json", payload)
         try:
             config_revisions.record_account_revision(revision_dir, previous)
             config_revisions.record_account_revision(revision_dir, Config.from_dict(get_config(workspace)), origin, provenance)
@@ -914,22 +1293,28 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             LOG.warning("Campus configuration revision indexing deferred")
         schedules[workspace] = settings
         queued = pending.get(workspace)
-        if queued and queued.daily and queued.settings != settings:
-            queue_store.finish(workspace.name, queued.filename)
-            pending.pop(workspace)
-            persist_status(workspace, "interrupted", job=queued, reason="schedule_changed")
+        if queued and queued.daily and not daily_snapshot_current(workspace, queued):
+            retire_queued(workspace, queued)
         schedule_updated.set()
 
-    def put_config(workspace: Path, draft: dict, *, origin="settings", provenance=None) -> dict:
+    def validated_config_settings(workspace: Path, draft: dict) -> CampusSettings:
         clean = clean_configuration(draft)
         old = _settings(workspace)
         timing = DailySettings.model_validate({**old.scheduled.model_dump(), **{
             key: val for key, val in draft.get("scheduled", {}).items() if key in DailySettings.model_fields
         }})
-        validated = CampusSettings.model_validate({**old.model_dump(), "configuration": clean,
-                                                  "scheduled": timing.model_dump(),
-                                                  "language": draft.get("output", {}).get("report_language", old.language)})
-        update_settings(workspace, validated, origin=origin, provenance=provenance)
+        return CampusSettings.model_validate({**old.model_dump(), "configuration": clean,
+                                              "scheduled": timing.model_dump(),
+                                              "language": draft.get("output", {}).get("report_language", old.language)})
+
+    def put_config(workspace: Path, draft: dict, *, origin="settings", provenance=None,
+                   save_preset: bool = False) -> dict:
+        validated = validated_config_settings(workspace, draft)
+        personal_preset = None
+        if save_preset:
+            canonical = workspace_config(validated, presets[validated.preset]["config"])
+            personal_preset = export_profile(Config.from_dict(canonical))["config"]
+        update_settings(workspace, validated, origin=origin, provenance=provenance, personal_preset=personal_preset)
         return get_config(workspace)
 
     def configuration_conflict(request: Request, workspace: Path):
@@ -945,13 +1330,21 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         return JSONResponse(data, headers={"ETag": _config_tag(data)})
 
     @app.get("/api/config/presets")
-    async def desktop_presets(_workspace: Path = Depends(require_workspace)):
-        return list(presets.values())
+    async def desktop_presets(workspace: Path = Depends(require_workspace)):
+        config = Config.from_dict(get_config(workspace))
+        stored = _stored_settings(workspace).personal_presets
+        active = stored.get(config.profile)
+        personal_active = active is not None and active == export_profile(config)["config"]
+        builtins = [{**preset, "selected": not personal_active and preset["config"]["profile"] == config.profile}
+                    for preset in presets.values()]
+        personal = [{"label": name, "config": data, "personal": True, "selected": personal_active and data == active}
+                    for name, data in stored.items()]
+        return builtins + personal
 
     @app.get("/api/ai/settings")
     async def desktop_ai_settings(_workspace: Path = Depends(require_workspace)):
-        return {"enabled": model_key is not None, "model": sjtu_model.MODEL if model_key else "",
-                "display_name": "DeepSeek V4 Flash" if model_key else ""}
+        return {"enabled": model_enabled, "model": sjtu_model.MODEL if model_enabled else "",
+                "display_name": "DeepSeek V4 Flash" if model_enabled else ""}
 
     @app.post("/api/config")
     async def desktop_config_save(draft: dict, request: Request, workspace: Path = Depends(require_workspace)):
@@ -1070,7 +1463,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         return JSONResponse({"ok": True}, headers={"ETag": _config_tag(saved)})
 
     @app.post("/api/config/import")
-    async def desktop_config_import(draft: dict, request: Request, apply: bool = False,
+    async def desktop_config_import(draft: dict, request: Request, apply: bool = False, save_preset: bool = False,
                                     workspace: Path = Depends(require_workspace)):
         if conflict := configuration_conflict(request, workspace):
             return conflict
@@ -1079,7 +1472,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             imported, summary = import_profile(draft, Config.from_dict(current))
             data = imported.to_dict()
             if apply:
-                current = put_config(workspace, data, origin="import")
+                current = put_config(workspace, data, origin="import", save_preset=save_preset)
             else:
                 clean_configuration(data)
         except ValueError as exc:
@@ -1137,22 +1530,36 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         update_settings(workspace, settings)
         return settings.model_dump(exclude={"configuration", "paused"})
 
+    def search_details(workspace: Path, filename: str, result: dict, *, queue_position: int | None = None):
+        path = workspace / "output" / filename
+        progress = read_progress(path) if queue_position is None else {}
+        return {**progress, "id": filename, "status": result.get("status"),
+                "phase": progress.get("phase", "search"), "started_at": result.get("started_at"),
+                "finished_at": result.get("finished_at"), "queue_position": queue_position,
+                "automatic": bool(result.get("automatic")), "report_ready": path.is_file() and not path.is_symlink(),
+                "report_url": "/reports/" + filename, "reason": result.get("reason"),
+                "evidence_ready": result.get("evidence_ready")}
+
     @app.get("/api/reports")
     async def reports(workspace: Path = Depends(require_workspace)):
-        names = _report_names(workspace)
+        all_names = _report_names(workspace, limit=None)
+        names = all_names[:50]
         result = read_status(workspace)
         active = jobs.get(workspace)
         waiting = pending.get(workspace)
         running, queued = active is not None, waiting is not None
-        status = result.get("status")
-        if not (running or queued) and status in {"running", "queued"}:
+        active_job = active[0] if active else waiting
+        status = "running" if running else "queued" if queued else result.get("status")
+        if active_job and result.get("filename") != active_job.filename:
+            result = {}
+        if not active_job and status in {"running", "queued"}:
             outcome = queue_store.outcome(workspace.name, result.get("filename", ""))
             if outcome:
                 result.update(outcome)
             status = result["status"] if outcome else "interrupted"
-        active_job = active[0] if active else waiting
         automatic = bool(active_job.daily) if active_job else result.get("automatic", False)
         response = {"running": running, "queued": queued, "status": status, "reports": names,
+                    "latest_report": _latest_report_name(all_names),
                     "configured": (workspace / "settings.json").is_file(),
                     "automatic": automatic,
                     "run_report": active_job.filename if active_job and active_job.filename in names else None,
@@ -1161,24 +1568,19 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             response["queue_position"] = list(pending).index(workspace) + 1
         filename = active_job.filename if active_job else result.get("filename")
         if isinstance(filename, str) and REPORT_NAME.fullmatch(filename):
-            progress = read_progress(workspace / "output" / filename) if not queued else {}
-            response["search"] = {**progress, "id": filename, "status": status,
-                                  "phase": progress.get("phase", "search"), "started_at": result.get("started_at"),
-                                  "finished_at": result.get("finished_at"), "queue_position": response.get("queue_position"),
-                                  "automatic": automatic,
-                                  "report_ready": filename in names, "report_url": "/reports/" + filename,
-                                  "reason": result.get("reason"), "evidence_ready": result.get("evidence_ready")}
-        if model_queue:
-            response["model_queue"] = await run_in_threadpool(model_queue.status)
+            response["search"] = search_details(workspace, filename, {**result, "status": status, "automatic": automatic},
+                                                queue_position=response.get("queue_position"))
+        if model_status:
+            response["model_queue"] = await run_in_threadpool(model_status)
         return response
 
     @app.post("/api/run", status_code=202)
     async def run_search(run: RunRequest | None = None, hours: int | None = Query(None, ge=1, le=8760),
                          workspace: Path = Depends(require_workspace)):
         run = run or RunRequest()
-        if workspace in jobs or workspace in pending:
+        if workspace_busy(workspace):
             raise HTTPException(409, "你的检索正在运行或排队")
-        if len(pending) >= SEARCH_PENDING:
+        if queue_full():
             raise HTTPException(429, "当前检索较多，请稍后再试")
         if not run.demo and not (workspace / "settings.json").is_file():
             raise HTTPException(409, "请先保存个人检索设置")
@@ -1189,10 +1591,34 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 raise HTTPException(400, str(exc)) from None
         filename = _report_filename(campus_schedule.campus_now(), demo=run.demo)
         try:
-            state = enqueue(workspace, SearchJob(settings=_settings(workspace), filename=filename, demo=run.demo, hours=hours))
+            state = await enqueue(workspace, SearchJob(settings=_settings(workspace), filename=filename,
+                                                       demo=run.demo, hours=hours))
         except sqlite3.Error:
             raise HTTPException(503, "检索队列暂时无法保存，请稍后重试") from None
         return {"status": state, "task_id": filename}
+
+    @app.get("/api/run/{filename}")
+    async def run_status(filename: str, workspace: Path = Depends(require_workspace)):
+        if not REPORT_NAME.fullmatch(filename):
+            raise HTTPException(404, "未找到检索任务")
+        result = read_status(workspace)
+        if result.get("filename") != filename:
+            result = {}
+        active = jobs.get(workspace)
+        waiting = pending.get(workspace)
+        if active and active[0].filename == filename:
+            return search_details(workspace, filename, {**result, "status": "running", "automatic": bool(active[0].daily)})
+        if waiting and waiting.filename == filename:
+            return search_details(workspace, filename, {**result, "status": "queued", "automatic": bool(waiting.daily)},
+                                  queue_position=list(pending).index(workspace) + 1)
+        outcome = await run_in_threadpool(queue_store.outcome, workspace.name, filename)
+        if outcome:
+            return search_details(workspace, filename, outcome)
+        if result:
+            if result.get("status") in {"running", "queued"}:
+                result["status"] = "interrupted"
+            return search_details(workspace, filename, result)
+        raise HTTPException(404, "未找到检索任务")
 
     def private_report(filename: str, workspace: Path, *, framed: bool, owner: bool = False):
         path = workspace / "output" / filename
@@ -1201,19 +1627,26 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
             raise HTTPException(404, "未找到日报")
         if owner and not filename.endswith("-demo.html"):
             with account_output(path.parent):
-                if run_id := report_evidence_id(filename):
-                    html = path.read_text(encoding="utf-8")
-                    html, feedback = attach_controls(html, path, None, campus_run_id=run_id)
-                    if feedback:
-                        html, headers = protect_report(html, _language(workspace), feedback=True)
-                        policy = headers["Content-Security-Policy"]
-                        headers["Content-Security-Policy"] = "sandbox allow-scripts allow-same-origin allow-popups " \
-                            "allow-popups-to-escape-sandbox; " + policy.replace("img-src 'self' data: https:", "img-src data:")
-                        if not framed:
-                            headers["Content-Security-Policy"] = headers["Content-Security-Policy"].replace(
-                                "frame-ancestors 'self'", "frame-ancestors 'none'")
-                        headers["X-Frame-Options"] = "SAMEORIGIN" if framed else "DENY"
-                        return HTMLResponse(html, headers=headers)
+                controls = report_controls(path, None, report_evidence_id(filename), campus=True)
+            if controls:
+                language = _language(workspace)
+                with report_cache_locks[hash(path) % len(report_cache_locks)]:
+                    stat = path.stat()
+                    if stat.st_size <= REPORT_CACHE_INPUT_LIMIT:
+                        version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                        prepared = cached_owner_report(path, version, language, controls)
+                    else:
+                        prepared = prepare_owner_report(path, language, controls)
+                if prepared is not None:
+                    html, headers = render_prepared_report(prepared)
+                    policy = headers["Content-Security-Policy"]
+                    policy = policy.replace("img-src 'self' data: https:", "img-src data:")
+                    if not framed:
+                        policy = policy.replace("frame-ancestors 'self'", "frame-ancestors 'none'")
+                    headers["Content-Security-Policy"] = ("sandbox allow-scripts allow-same-origin allow-popups "
+                                                          "allow-popups-to-escape-sandbox; " + policy)
+                    headers["X-Frame-Options"] = "SAMEORIGIN" if framed else "DENY"
+                    return HTMLResponse(html, headers=headers)
         return FileResponse(path, media_type="text/html", headers={
             "Content-Security-Policy": "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; "
                                        "default-src 'none'; script-src 'unsafe-inline'; "
@@ -1339,11 +1772,11 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
 
     @app.get("/report/latest", response_class=HTMLResponse)
     async def report_latest(request: Request, ui: bool = False):
-        workspace = workspace_for(request)
+        workspace = await workspace_for(request)
         if workspace is None:
             return RedirectResponse("/", status_code=303)
-        if names := _report_names(workspace):
-            return await run_in_threadpool(private_report, names[0], workspace, framed=ui, owner=True)
+        if latest := _latest_report_name(_report_names(workspace, limit=None)):
+            return await run_in_threadpool(private_report, latest, workspace, framed=ui, owner=True)
         return _workspace_page(render_empty_dashboard(), _language(workspace), framed=True)
 
     return app

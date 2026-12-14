@@ -99,6 +99,35 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertIn("长度上限", saved["error"])
         model.assert_called_once()
 
+    def test_model_quota_waits_until_retry_after_and_resumes_drafting(self):
+        run = self.optimizer.launch("Improve recall", rounds=1)
+        evidence = {"version": CAPTURE_VERSION, "sources": [], "window": {}, "captures": {}}
+        self.store.update(self.scope, run["id"], {"stage": "propose", "snapshot": evidence})
+        provider = {"base_url": "https://model.example.test/v1", "model": "fixture"}
+        request = httpx.Request("POST", provider["base_url"] + "/chat/completions")
+        response = httpx.Response(429, headers={"Retry-After": "14"}, request=request)
+        limited = httpx.HTTPStatusError("Account quota", request=request, response=response)
+        now = 100.0
+        with (patch("neurodaily.optimization.time", side_effect=lambda: now),
+              patch("neurodaily.optimization.public_evidence", return_value=evidence),
+              patch("neurodaily.optimization.ai_summary.load_cfg", return_value=provider),
+              patch("neurodaily.optimization.ai_summary.api_key", return_value="sample"),
+              patch("neurodaily.optimization.ai_summary._chat_request",
+                    side_effect=[limited, {"content": '{"candidates": []}'}]) as model):
+            self.assertEqual(self.optimizer.tick(Event()), 14)
+            paused = self.store.get(self.scope, run["id"])
+            self.assertEqual((paused["status"], paused["stage"], paused["round"]), ("queued", "propose", 0))
+            self.assertEqual(paused["model_retry_at"], 114)
+            now = 113
+            self.assertEqual(self.optimizer.tick(Event()), 1)
+            self.assertEqual(model.call_count, 1)
+            now = 114
+            self.optimizer.tick(Event())
+        finished = self.store.get(self.scope, run["id"])
+        self.assertEqual((finished["status"], finished["round"]), ("completed", 1))
+        self.assertEqual(finished["model_retry_attempts"], 0)
+        self.assertEqual(model.call_count, 2)
+
     @contextmanager
     def fake_trials(self):
         first = {"title": "broaden", "patch": {"search": {"query": "neuroscience"}}}
@@ -388,7 +417,7 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertEqual(diagnostics.request_count, 2)
         self.assertEqual((use["requests"], use["reason"]), (2, "online_request_budget_exhausted"))
 
-    def test_capture_worker_limits_parallel_http_and_keeps_incomplete_diagnostics(self):
+    def test_capture_keeps_finished_requests_and_automatically_uses_another_batch(self):
         run = self.optimizer.launch("PubMed", rounds=1, max_sources=2, online_requests=3)
         self.store.update(self.scope, run["id"], {"status": "running"})
         sent = []
@@ -399,39 +428,195 @@ class SearchOptimizationTests(unittest.TestCase):
 
         def fetch(_config, name, start, end, *, broad=False):
             with source_http.capture_requests() as diagnostic:
-                source_http.get("https://example.test/" + name, retries=0)
+                source_http.get(f"https://example.test/{name}/{start}/{broad}", retries=0)
                 return [], {**diagnostic.as_dict(0), "captured": 0}
 
         with httpx.Client(transport=httpx.MockTransport(response), event_hooks=source_http._source_get_events) as client:
             with patch.object(source_http, "_client", client), patch("neurodaily.optimization.recent_history", return_value=[]), \
                  patch("neurodaily.optimization_evidence._fetch", side_effect=fetch), \
-                 patch("neurodaily.optimization._propose", side_effect=AssertionError("Partial capture cannot call model")):
-                self.drain(self.optimizer, run["id"])
+                 patch("neurodaily.optimization._propose", return_value=[]) as model:
+                delay = self.optimizer.tick(Event())
+                queued = self.store.get(self.scope, run["id"])
+                self.assertEqual((queued["status"], queued["stage"]), ("queued", "capture"))
+                self.assertGreater(delay, 0)
+                self.assertEqual(len(sent), 3)
+                model.assert_not_called()
+                restored = Optimizer(str(self.path), Store(self.store.path))
+                with patch("neurodaily.optimization.time", return_value=queued["evidence_retry_at"]):
+                    restored.tick(Event())
+                model.assert_called_once()
         completed = self.optimizer.state(run["conversation_id"])
-        self.assertEqual(len(sent), 3)
+        self.assertGreater(len(sent), 3)
+        self.assertEqual(len(set(sent)), len(sent))
         self.assertEqual(completed["run"]["status"], "completed")
-        self.assertEqual(completed["run"]["blockers"], ["online_request_budget_exhausted"])
+        self.assertEqual(completed["run"]["blockers"], [])
         self.assertTrue(completed["evidence"])
 
-    def test_incomplete_holdout_cannot_promote_candidate_to_review(self):
+    def test_incomplete_holdout_resumes_before_promoting_candidate_to_review(self):
         run = self.optimizer.launch("Probe two holdout records", rounds=2, online_requests=1)
         self.store.update(self.scope, run["id"], {"status": "running"})
 
         def verify(*args, **kwargs):
             for path in ("/one", "/two"):
-                source_http.get("https://example.test" + path, retries=0)
+                def probe():
+                    return source_http.get("https://example.test" + path, retries=0) is not None
+                kwargs.get("checkpoint", lambda _key, call: call())(path, probe)
             return result(1, 2)
 
         with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200)),
                           event_hooks=source_http._source_get_events) as client:
             with self.fake_trials(), patch.object(source_http, "_client", client), \
                  patch("neurodaily.optimization.verify_candidate", side_effect=verify):
-                self.drain(self.optimizer, run["id"])
+                self.optimizer.tick(Event())
+                queued = self.store.get(self.scope, run["id"])
+                self.assertEqual((queued["status"], queued["stage"]), ("queued", "verify"))
+                self.assertFalse(queued["verified"])
+                with patch("neurodaily.optimization.time", return_value=queued["evidence_retry_at"]):
+                    self.optimizer.tick(Event())
         completed = self.optimizer.state(run["conversation_id"])
-        self.assertEqual(completed["run"]["status"], "completed")
-        self.assertEqual(completed["run"]["blockers"], ["online_request_budget_exhausted"])
-        self.assertEqual(completed["budget_usage"][-1]["phase"], "holdout")
-        self.assertEqual(completed["budget_usage"][-1]["requests"], 1)
+        self.assertEqual(completed["run"]["status"], "review")
+        self.assertEqual(completed["run"]["candidates"][0]["title"], "qualify")
+        batches = [use for use in completed["budget_usage"] if use["phase"].startswith("holdout")]
+        self.assertEqual([use["requests"] for use in batches], [1, 1])
+
+    def test_failed_holdout_uses_remaining_rounds_for_a_new_draft(self):
+        run = self.optimizer.launch("Find a verified improvement", rounds=2)
+        first = {"title": "First draft", "patch": {"search": {"query": "TI=attention"}}}
+        second = {"title": "Revised draft", "patch": {"search": {"query": "TI=memory"}}}
+        with self.fake_trials(), patch("neurodaily.optimization._propose", side_effect=[[first], [second]]) as model, \
+             patch("neurodaily.optimization.evaluate_candidate", return_value=result(1, 2)), \
+             patch("neurodaily.optimization.verify_candidate", side_effect=[
+                 {**result(1, 2), "eligible": False, "reasons": ["native_trial_incomplete"]}, result(1, 2)
+             ]) as verify:
+            self.optimizer.tick(Event())
+        state = self.optimizer.state()["run"]
+        self.assertEqual(state["id"], run["id"])
+        self.assertEqual(state["status"], "review")
+        self.assertEqual([row["title"] for row in state["candidates"]], ["Revised draft"])
+        self.assertEqual(model.call_args_list[1].args[0]["holdout_cycle"], 2)
+        self.assertEqual(verify.call_count, 2)
+
+    def test_refining_unapplied_draft_preserves_prior_search_edits(self):
+        self.base.search = {"query": "TI=attention", "rules": {"trial": "TS=memory"}}
+        self.base.save(str(self.path))
+        first = self.optimizer.launch("Broaden the paper search")
+        previous = {"id": "first-draft", "title": "Include cortical research",
+                    "patch": {"search": {"query": "TI=cortex", "rules": {"trial": None}}}}
+        self.store.update(self.scope, first["id"], {"status": "review", "stage": "review", "choices": [previous]})
+        conversation = first["conversation_id"]
+        text = "以上一份草案为基础，只把论文排序改为最新发布。"
+        plan = self.optimizer.plan(text, conversation_id=conversation, rounds=1)
+        self.assertEqual(plan["refinement"], {"run_id": first["id"], "candidate_id": "first-draft",
+                                             "title": previous["title"]})
+        fresh = self.optimizer.plan("从当前配置重新开始，不用上一份草案。", conversation_id=conversation)
+        self.assertNotIn("refinement", fresh)
+        run = self.optimizer.launch(text, conversation_id=conversation, rounds=1,
+                                    expected_plan_fingerprint=plan["plan_fingerprint"])
+        with self.fake_trials(), patch("neurodaily.optimization._propose", return_value=[
+                {"title": "Latest first", "patch": {"search": {"sort": "latest"}}}
+        ]) as propose:
+            self.optimizer.tick(Event())
+        self.assertEqual(propose.call_args.args[3].search, {"query": "TI=cortex", "rules": {}})
+        finished = self.optimizer.state()["run"]
+        draft = finished.get("draft_candidate") or finished["candidates"][0]
+        exported = self.optimizer.export_candidate(run["id"], draft["id"])["config"]
+        self.assertEqual(exported["search"], {"query": "TI=cortex", "sort": "latest", "rules": {}})
+        self.assertEqual(self.optimizer.current()[1].search, self.base.search)
+
+    def test_equal_development_finalists_can_get_independent_results(self):
+        self.optimizer.launch("Check both retrieval alternatives", rounds=1)
+        first = {"title": "Missing holdout labels", "patch": {"search": {"query": "TI=attention"}}}
+        other = {"title": "Verified without further labels", "patch": {"search": {"query": "TI=memory"}}}
+        unjudged = {**result(1, 2), "eligible": False, "needed": [{"ids": ["pmid:15"]}],
+                    "_observation": {"baseline": {}}, "reasons": ["native_trial_changes_need_relevance_judgments"]}
+        with self.fake_trials(), patch("neurodaily.optimization._propose", return_value=[first, other]), \
+             patch("neurodaily.optimization.evaluate_candidate", return_value=result(1, 2)), \
+             patch("neurodaily.optimization.verify_candidate", side_effect=[unjudged, result(1, 2)]) as verify:
+            self.optimizer.tick(Event())
+        state = self.optimizer.state()["run"]
+        self.assertEqual(state["status"], "review")
+        self.assertEqual([row["title"] for row in state["candidates"]], [other["title"]])
+        self.assertEqual(verify.call_count, 2)
+
+    def test_blocked_trial_still_offers_a_new_downloadable_configuration(self):
+        from fastapi import FastAPI
+        from neurodaily.profile_exchange import import_profile
+
+        run = self.optimizer.launch("Improve recall", rounds=1)
+        idea = {"title": "Follow cortical circuits", "patch": {"search": {"query": "TI=cortex"}}}
+        blocked = {**result(1, 2), "eligible": False, "reasons": ["changed_source_unavailable"],
+                   "details": {"unavailable_changed_sources": ["openalex"]}}
+        with self.fake_trials(), patch("neurodaily.optimization._propose", return_value=[idea]), \
+             patch("neurodaily.optimization.evaluate_candidate", return_value=blocked):
+            self.optimizer.tick(Event())
+        app = FastAPI()
+        app.include_router(router(self.optimizer))
+        client = TestClient(app)
+        review = client.get("/api/optimization").json()["run"]
+        self.assertEqual(review["status"], "completed")
+        draft = review["draft_candidate"]
+        self.assertEqual(draft["title"], idea["title"])
+        self.assertEqual(draft["details"]["unavailable_changed_sources"], ["openalex"])
+        self.assertNotIn("no_positive_relevance_judgment_in_window", draft["reasons"])
+        self.assertNotIn("patch", draft)
+        root = f'/api/optimization/runs/{run["id"]}'
+        downloaded = client.get(f'{root}/candidates/{draft["id"]}/export')
+        self.assertEqual(downloaded.status_code, 200)
+        self.assertIn("attachment", downloaded.headers["Content-Disposition"])
+        config, _ = import_profile(downloaded.json(), self.base)
+        self.assertEqual(config.search["query"], "TI=cortex")
+        self.assertEqual(client.post(root + "/accept", json={"candidate_id": draft["id"]}).status_code, 409)
+        self.assertEqual(self.optimizer.current()[1].version(), self.base.version())
+        self.base.profile = "another-workspace"
+        self.base.save(str(self.path))
+        self.assertEqual(client.get(f'{root}/candidates/{draft["id"]}/export').status_code, 404)
+
+    def test_no_valid_model_change_still_offers_a_safe_alternative(self):
+        from neurodaily.profile_exchange import export_profile
+
+        run = self.optimizer.launch("Prioritize relevant papers when reviewing reports", rounds=1)
+        with self.fake_trials(), patch("neurodaily.optimization._propose", return_value=[]):
+            self.optimizer.tick(Event())
+        review = self.optimizer.state()["run"]
+        draft = review["draft_candidate"]
+        downloaded = self.optimizer.export_candidate(run["id"], draft["id"])["config"]
+        self.assertEqual(downloaded["search"]["sort"], "relevance")
+        self.assertEqual(downloaded["search"].get("query", ""), self.base.search.get("query", ""))
+        self.assertEqual(downloaded["sources"], export_profile(self.base)["config"]["sources"])
+        self.assertEqual(draft["review_state"], "draft_pending")
+
+    def test_legacy_budget_termination_can_restart_under_the_same_run_id(self):
+        run = self.optimizer.launch("Resume interrupted evidence", rounds=1)
+        self.store.update(self.scope, run["id"], {"status": "completed", "stage": "done",
+                                                 "blockers": ["online_request_budget_exhausted"]})
+        retry = self.optimizer.command(run["id"], "resume")
+        self.assertEqual((retry["id"], retry["status"], retry["stage"]), (run["id"], "queued", "capture"))
+        self.assertEqual(retry["blockers"], [])
+
+    def test_budget_without_progress_pauses_instead_of_certifying_a_partial_trial(self):
+        run = self.optimizer.launch("Probe two inseparable requests", rounds=2, online_requests=1)
+
+        def capture(*args, checkpoint, **kwargs):
+            def one_observation():
+                for path in ("/first", "/second"):
+                    source_http.get("https://example.test" + path, retries=0)
+                return []
+            checkpoint("single", one_observation)
+            return {"version": CAPTURE_VERSION, "sources": [], "window": {}}
+
+        with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200)),
+                          event_hooks=source_http._source_get_events) as client:
+            with patch.object(source_http, "_client", client), \
+                 patch("neurodaily.optimization.capture_evidence", side_effect=capture), \
+                 patch("neurodaily.optimization._propose") as model:
+                self.optimizer.tick(Event())
+                queued = self.store.get(self.scope, run["id"])
+                with patch("neurodaily.optimization.time", return_value=queued["evidence_retry_at"]):
+                    self.optimizer.tick(Event())
+                model.assert_not_called()
+        paused = self.store.get(self.scope, run["id"])
+        self.assertEqual((paused["status"], paused["stage"]), ("interrupted", "capture"))
+        self.assertEqual(self.optimizer.command(run["id"], "resume")["status"], "queued")
 
     def test_time_limit_and_cancellation_stop_further_http(self):
         run = self.optimizer.launch("Probe time and then stop", online_seconds=1)
@@ -512,8 +697,13 @@ class SearchOptimizationTests(unittest.TestCase):
         run = {"id": "a" * 32, "round": 0, "allow_tradeoffs": False, "use_report_feedback": True,
                "report_feedback": [{"source": "pubmed", "relevant": False, "report_date": "2026-11-01", "title": "Earlier vote"},
                                    {"source": "pubmed", "relevant": True, "report_date": "2026-11-19", "title": "Holdout vote"}]}
+        development = {"configured": {"status": "ok"}}
         evidence = {"window": {"development_end": "2026-11-15"}, "sources": [
-            {"source": "pubmed", "examples": [{"date": "2026-11-01", "details": {"summary": "UI only"}}]}]}
+            {"source": "pubmed", "examples": [{"date": "2026-11-01", "details": {"summary": "UI only"}}],
+             "windows": {"development": development, "holdout": {"configured": {"status": "empty"}}}},
+            {"source": "openalex", "windows": {"development": development,
+                                               "holdout": {"configured": {"status": "limited"}}}},
+        ]}
         with patch("neurodaily.optimization.ai_summary.load_cfg", return_value=fixture), \
              patch("neurodaily.optimization.ai_summary.api_key", return_value="sample"), \
              patch("neurodaily.optimization.ai_summary._chat_request", return_value={"content": '{"candidates":[]}'}) as model:
@@ -524,6 +714,8 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertEqual({row["label"]: row["count"] for row in enabled["report_preferences_by_source"]},
                          {"starred": 1, "irrelevant": 1})
         self.assertNotIn("details", enabled["source_evidence"][0]["examples"][0])
+        self.assertEqual(enabled["available_sources"], ["pubmed"])
+        self.assertNotIn("holdout", enabled["source_evidence"][1])
         self.assertEqual((disabled["report_feedback"], disabled["report_preferences_by_source"]), ([], []))
 
     def test_conversation_scoping_controls_and_label_aliases(self):

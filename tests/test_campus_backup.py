@@ -6,6 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
+from neurodaily.campus_accounts import Accounts
 from neurodaily.campus_backup import backup, restore
 
 
@@ -25,6 +26,10 @@ class CampusBackupTests(unittest.TestCase):
             (data / "worker-transient").mkdir()
             (data / "worker-transient" / "private.json").write_text("{}")
             database = data / "accounts.sqlite3"
+            accounts = Accounts(data)
+            account = accounts.register("fixture", "isolated test password")
+            token = accounts.issue_session("fixture", account.workspace, "", account.salt)
+            accounts.issue_reset_code("fixture")
             with closing(sqlite3.connect(database)) as writer:
                 writer.execute("PRAGMA journal_mode=WAL")
                 writer.execute("CREATE TABLE account (name TEXT)")
@@ -37,6 +42,10 @@ class CampusBackupTests(unittest.TestCase):
             restore(snapshot, restored, cert, identity)
             with closing(sqlite3.connect(restored / "accounts.sqlite3")) as reader:
                 self.assertEqual(reader.execute("SELECT name FROM account").fetchall(), [("fixture",)])
+                self.assertEqual(reader.execute("SELECT username FROM accounts").fetchall(), [("fixture",)])
+                self.assertEqual(reader.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
+                self.assertEqual(reader.execute("SELECT COUNT(*) FROM password_resets").fetchone()[0], 0)
+            self.assertEqual(accounts.session_workspace("fixture", token), account.workspace)
             self.assertEqual((restored / "settings.json").read_bytes(), (data / "settings.json").read_bytes())
             self.assertEqual((restored / "report.html").read_bytes(), (data / "report.html").read_bytes())
             self.assertFalse((restored / "worker-transient").exists())

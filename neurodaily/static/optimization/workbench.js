@@ -1,5 +1,5 @@
-import {t} from './workbench-copy.js?v=7';
-import {categories, element, evidenceCategory, refreshRecordLabels, renderEvidence, renderPlan, renderReview, renderTrialDiagnostics} from './workbench-render.js?v=10';
+import {t} from './workbench-copy.js?v=9';
+import {categories, element, evidenceCategory, refreshRecordLabels, renderEvidence, renderPlan, renderReview, renderTrialDiagnostics} from './workbench-render.js?v=12';
 
 const api = '/api/optimization';
 const workbench = document.getElementById('optimization-workbench');
@@ -103,7 +103,7 @@ function setupWorkbench(root) {
       chat.inputAreaStyle = {display: 'none'};
       chat.auxiliaryStyle = '.nd-chat-text{white-space:pre-wrap;overflow-wrap:anywhere}';
       chat.messageStyles = {default: {
-        shared: {bubble: {fontSize: '.85rem', color: 'var(--text)'}},
+        shared: {bubble: {fontSize: 'var(--optimization-text-size)', lineHeight: '1.5', color: 'var(--text)'}},
         user: {bubble: {backgroundColor: '#173145'}},
         ai: {bubble: {backgroundColor: 'var(--panel2)'}},
       }};
@@ -218,8 +218,11 @@ function setupWorkbench(root) {
     const node = get('budget-usage');
     const uses = state?.budget_usage || [];
     const text = uses.map(use => {
-      const phase = use.phase.startsWith('round:') ? t('onlineRound', {round: use.phase.split(':')[1]})
-        : t(use.phase === 'capture' ? 'onlineCapture' : 'onlineHoldout');
+      const parts = use.phase.split(':');
+      const batch = parts.indexOf('batch');
+      const label = parts[0] === 'round' ? t('onlineRound', {round: parts[1]})
+        : t(parts[0] === 'capture' ? 'onlineCapture' : 'onlineHoldout');
+      const phase = batch === -1 ? label : `${label} · ${t('onlineBatch', {batch: parts[batch + 1]})}`;
       return t('onlineUsage', {phase, requests: use.requests, requestLimit: use.request_limit,
         seconds: use.elapsed_seconds, secondsLimit: use.seconds_limit}) + (use.reason ? ' · ' + t(use.reason) : '');
     }).join(' | ');
@@ -240,7 +243,9 @@ function setupWorkbench(root) {
     send.disabled = cannotSend || run?.status === 'awaiting_labels';
     get('confirm-plan').disabled = send.disabled || !planned;
     cancel.hidden = !['queued', 'running', 'awaiting_labels'].includes(run?.status);
-    resume.hidden = !['interrupted', 'cancelled'].includes(run?.status);
+    const budgetEnded = run?.status === 'completed' && (run.blockers || []).some(reason =>
+      ['online_request_budget_exhausted', 'online_time_budget_exhausted'].includes(reason));
+    resume.hidden = !budgetEnded && !['interrupted', 'cancelled'].includes(run?.status);
     get('reject').hidden = run?.status !== 'review';
     get('reject').disabled = action;
     rollback.hidden = run?.status !== 'applied';
@@ -264,7 +269,7 @@ function setupWorkbench(root) {
     }
     const round = run?.stage === 'propose' ? (run.round || 0) + 1 : run?.round || 1;
     const activeStage = run?.status === 'running' && run.stage && run.stage !== run.status ? t(run.stage) : '';
-    const nextStatus = run ? [t(run.status, {round}), activeStage]
+    const nextStatus = run ? [run.status === 'queued' && run.evidence_retry_at ? t('evidenceQueued') : t(run.status, {round}), activeStage]
       .filter(Boolean).join(' · ') : t(state ? 'noRuns' : 'loading');
     if (status.textContent !== nextStatus) status.textContent = nextStatus;
     paintBudget();
@@ -312,7 +317,7 @@ function setupWorkbench(root) {
       }).catch(() => { /* The detailed ledger is still available through its link. */ });
     }
     const modelSummary = modelSummaries.get(run?.id);
-    const reviewKey = JSON.stringify([run?.id, run?.status, run?.candidates, run?.baseline_metrics,
+    const reviewKey = JSON.stringify([run?.id, run?.status, run?.candidates, run?.draft_candidate, run?.baseline_metrics,
       run?.labels_changed, run?.evidence_outdated, state?.labels, modelSummary]);
     if (lastReview !== reviewKey) {
       lastReview = reviewKey;
@@ -468,18 +473,19 @@ function setupWorkbench(root) {
   }
 
   const runPath = (name) => '/runs/' + encodeURIComponent(state.run.id) + '/' + name;
-  const mayApply = () => {
-    if (!window.ndCanUpdateSearch || window.ndCanUpdateSearch()) return true;
+  const workspaceCanApply = () => window.parent === window || window.parent.ndCanApplyWorkspaceConfig?.() !== false;
+  const mayApply = (writeSettings = false) => {
+    if (window.ndCanUpdateSearch?.() !== false && (!writeSettings || workspaceCanApply())) return true;
     showError(t('needSave'));
     return false;
   };
   const syncSettings = async () => {
-    if (window.ndRefreshSearchSettings && !await window.ndRefreshSearchSettings()) {
+    if (!workspaceCanApply() || (window.ndRefreshSearchSettings && !await window.ndRefreshSearchSettings())) {
       showError(t('refreshNeeded'));
     }
   };
   const accept = (candidate_id) => {
-    if (mayApply()) mutate(runPath('accept'), {candidate_id}, () => { pendingConfigSync = state.run.id; });
+    if (mayApply(true)) mutate(runPath('accept'), {candidate_id}, () => { pendingConfigSync = state.run.id; });
   };
   const mark = async (ids, relevant, date, button) => {
     if (action) return false;
@@ -625,7 +631,7 @@ function setupWorkbench(root) {
   resume.addEventListener('click', () => mutate(runPath('resume'), {}));
   get('reject').addEventListener('click', () => mutate(runPath('reject'), {}));
   rollback.addEventListener('click', () => {
-    if (mayApply() && confirm(t('rollbackConfirm'))) {
+    if (mayApply(true) && confirm(t('rollbackConfirm'))) {
       mutate(runPath('rollback'), {}, () => { pendingConfigSync = state.run.id; });
     }
   });

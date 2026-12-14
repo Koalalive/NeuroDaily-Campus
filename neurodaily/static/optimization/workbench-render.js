@@ -1,4 +1,4 @@
-import {t} from './workbench-copy.js?v=7';
+import {t} from './workbench-copy.js?v=9';
 
 export const categories = ['all', 'paper', 'trial', 'news', 'industry', 'conference'];
 const categoryMap = {
@@ -316,12 +316,14 @@ export function renderPlan(plan) {
   const row = (label, value) => { if (value) list.append(element('dt', t(label)), element('dd', value)); };
   row('planGoal', plan.objective);
   row('baseline', [plan.profile, (plan.profile_revision || plan.base_version || '').slice(0, 12)].filter(Boolean).join(' · '));
+  row('planRefinement', plan.refinement?.title);
   row('planLocked', (constraints.protected_settings || []).map(key => t(`locked_${key}`)).join(' · '));
   row('planJournals', (constraints.journals || []).join(' · '));
   row('planSources', (plan.sources || []).map(source => source.name + (source.enabled ? '' : ` (${t('sourceComparisonOnly')})`)).join(' · '));
   row('planExcluded', (plan.uncaptured_sources || []).join(' · '));
   row('planBudget', t('planBudgetValues', {rounds: budget.rounds, sources: budget.source_limit,
-    requests: budget.online_requests, seconds: budget.online_seconds}));
+    requests: budget.online_requests, seconds: budget.online_seconds}) + (budget.online_batch_limit
+    ? ' · ' + t('onlineBatchLimit', {batches: budget.online_batch_limit}) : ''));
   row('modelOutputLimit', budget.model_max_tokens == null ? t('modelOutputProviderDefault') :
     t('modelOutputTokens', {tokens: budget.model_max_tokens}));
   row('useReportFeedback', plan.report_feedback?.enabled ?
@@ -402,15 +404,17 @@ export function renderReview(run, onAccept, mark, labels, modelSummary) {
     ];
     fragment.append(element('p', details.filter(Boolean).join(' · '), 'optimization-muted'));
   }
-  const candidates = (run?.candidates || []).filter(candidate => candidate.eligible !== false);
+  const verified = (run?.candidates || []).filter(candidate => candidate.eligible !== false);
+  const draft = !verified.length && run?.draft_candidate;
+  const candidates = draft ? [draft] : verified;
   if (run?.status === 'completed' && !candidates.length && !run.conclusion) {
     fragment.append(element('p', t('noQualified'), 'optimization-muted'));
     return fragment;
   }
-  if (!candidates.length || !['review', 'applying', 'applied', 'rolling_back', 'rolled_back'].includes(run?.status)) {
+  if (!candidates.length || (!draft && !['review', 'applying', 'applied', 'rolling_back', 'rolled_back'].includes(run?.status))) {
     return fragment;
   }
-  fragment.append(element('h4', t('reviewTitle')));
+  fragment.append(element('h4', t(draft ? 'draftTitle' : 'reviewTitle')));
   if (run.status === 'review' && (run.labels_changed || run.evidence_outdated)) {
     fragment.append(element('p', t(run.evidence_outdated ? 'evidenceOutdated' : 'labelsChanged'), 'optimization-muted'));
   }
@@ -419,6 +423,13 @@ export function renderReview(run, onAccept, mark, labels, modelSummary) {
     const card = element('article', null, 'optimization-card');
     card.append(element('h5', candidate.title || t('candidate')));
     if (candidate.description) card.append(element('p', candidate.description));
+    if (draft) {
+      const blockers = (candidate.reasons || []).map(reason => t(reason));
+      const sources = [...new Set([...(candidate.details?.unavailable_changed_sources || []),
+        ...(candidate.details?.uncaptured_changed_sources || [])])];
+      if (sources.length) blockers.push(t('draftUnavailableSources', {sources: sources.join('、')}));
+      card.append(element('p', [t(candidate.review_state), ...blockers].join(' '), 'optimization-muted'));
+    }
     const baseline = candidate.baseline_metrics || candidate.comparison?.baseline_metrics || run.baseline_metrics || {};
     const data = candidate.metrics || {};
     const delta = candidate.delta || {};
@@ -471,7 +482,14 @@ export function renderReview(run, onAccept, mark, labels, modelSummary) {
       changes.append(element('pre', text));
       card.append(changes);
     }
-    if (run.status === 'review' && candidate.id && !run.labels_changed && !run.evidence_outdated) {
+    if (run.id && candidate.id) {
+      const download = element('a', t('draftDownload'));
+      download.href = '/api/optimization/runs/' + encodeURIComponent(run.id) +
+        '/candidates/' + encodeURIComponent(candidate.id) + '/export';
+      download.download = 'neurodaily-optimization.config.json';
+      card.append(download);
+    }
+    if (!draft && run.status === 'review' && candidate.id && !run.labels_changed && !run.evidence_outdated) {
       const accept = element('button', t('accept'));
       accept.type = 'button';
       accept.dataset.action = 'accept';

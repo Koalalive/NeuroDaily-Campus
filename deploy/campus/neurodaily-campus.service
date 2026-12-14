@@ -9,6 +9,7 @@ User=neurodaily-campus
 Group=neurodaily-campus
 EnvironmentFile=/etc/neurodaily-campus/campus.env
 Environment=NEURODAILY_HOME=/var/lib/neurodaily-campus
+LoadCredential=neurodaily-model-queue:/etc/neurodaily-campus/model-queue.key
 WorkingDirectory=/var/lib/neurodaily-campus
 ExecStart=/opt/neurodaily-campus/current/.venv/bin/neurodaily campus --port 8041 --data-dir /var/lib/neurodaily-campus/data
 StateDirectory=neurodaily-campus

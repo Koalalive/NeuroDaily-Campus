@@ -19,7 +19,21 @@ SANDBOX_SOCKET = "/run/neurodaily-model.sock"
 _MAX_REPORT_SIZE = 128 * 1024 * 1024
 
 
-def report_command(args: list[str], workspace: Path, broker: str | None) -> list[str]:
+def geography_cache(workspace: Path) -> Path | None:
+    """Only the current account's dedicated cache can outlive the worker."""
+    cache = workspace / "cache" / "geography"
+    try:
+        for path in (workspace, cache.parent, cache):
+            if path.is_symlink():
+                return None
+            path.mkdir(mode=0o700, exist_ok=True)
+        return cache
+    except OSError:
+        return None
+
+
+def report_command(args: list[str], workspace: Path, broker: str | None, *,
+                   geo_cache: Path | None = None) -> list[str]:
     binary = shutil.which("bwrap")
     if not binary or not sys.platform.startswith("linux"):
         raise RuntimeError("Linux report sandbox requires bubblewrap")
@@ -37,6 +51,8 @@ def report_command(args: list[str], workspace: Path, broker: str | None) -> list
     if Path(sys.prefix) != Path(sys.base_prefix):
         cmd.extend(("--ro-bind", sys.prefix, sys.prefix))
     cmd.extend(("--bind", str(workspace), str(workspace), "--chdir", str(workspace)))
+    if geo_cache is not None:
+        cmd.extend(("--bind", str(geo_cache), str(workspace / "output" / "geography_cache")))
     if broker:
         cmd.extend(("--ro-bind", broker, SANDBOX_SOCKET))
     return [*cmd, "--", *args]
@@ -80,7 +96,7 @@ def publish_report(source: Path, target: Path, previous: tuple | None,
                 temporary.unlink(missing_ok=True)
 
 
-def _forward(key_file: Path, payload: dict, timeout: int) -> dict:
+def _forward(key_file: Path | None, payload: dict, timeout: int) -> dict:
     from .ai_summary import _AI_CLIENT
 
     payload = {key: value for key, value in payload.items()
@@ -94,19 +110,37 @@ def _forward(key_file: Path, payload: dict, timeout: int) -> dict:
         return response
 
     try:
-        response = sjtu_model.request_with_quota(key_file, timeout, send)
-        return {"status": response.status_code, "body": response.json()}
+        if sjtu_model.proxy_enabled():
+            response = _AI_CLIENT.post(sjtu_model.PROXY_BASE_URL + "/chat/completions",
+                                       headers=sjtu_model.proxy_headers(timeout), json=payload,
+                                       timeout=sjtu_model.proxy_timeout(timeout))
+        elif key_file is not None:
+            response = sjtu_model.request_with_quota(key_file, timeout, send)
+        else:
+            return {"status": 503, "body": {}}
     except httpx.HTTPStatusError as exc:
-        return {"status": exc.response.status_code, "body": {}}
+        response = exc.response
+        body = {}
     except httpx.PoolTimeout:
         return {"status": 429, "body": {}}
     except (OSError, ValueError, httpx.RequestError):
         return {"status": 502, "body": {}}
+    else:
+        try:
+            body = response.json()
+        except ValueError:
+            if response.is_success:
+                return {"status": 502, "body": {}}
+            body = {}
+    result = {"status": response.status_code, "body": body}
+    if retry_after := response.headers.get("Retry-After"):
+        result["retry_after"] = retry_after
+    return result
 
 
 @asynccontextmanager
-async def model_gateway(key_file: Path):
-    slots = asyncio.Semaphore(16)
+async def model_gateway(key_file: Path | None, *, owner: str = "", lane: str = "interactive", slots=None):
+    slots = slots if slots is not None else asyncio.Semaphore(16)
 
     async def handle(reader, writer):
         try:
@@ -121,7 +155,8 @@ async def model_gateway(key_file: Path):
                     response = {"status": 429, "body": {}}
                 else:
                     async with slots:
-                        response = await asyncio.to_thread(_forward, key_file, payload, timeout)
+                        with sjtu_model.model_identity(owner, lane):
+                            response = await asyncio.to_thread(_forward, key_file, payload, timeout)
             except (asyncio.TimeoutError, KeyError, ValueError, TypeError):
                 response = {"status": 400, "body": {}}
             encoded = json.dumps(response).encode()

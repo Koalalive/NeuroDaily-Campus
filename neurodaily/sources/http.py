@@ -50,9 +50,9 @@ _SOURCE_DEADLINE = "Source request time limit reached"
 
 
 @contextmanager
-def source_request_budget(reserve, remaining, *, expired_reason="online_time_budget_exhausted"):
+def source_request_budget(reserve, remaining, *, expired_reason="online_time_budget_exhausted", on_blocked=None):
     """Attach an online trial's admission callbacks to its source GET requests."""
-    token = _request_budget.set((reserve, remaining, expired_reason))
+    token = _request_budget.set((reserve, remaining, expired_reason, on_blocked))
     try:
         yield
     finally:
@@ -79,6 +79,9 @@ def source_request_deadline(deadline):
 
 def _record_budget_failure(reason):
     record_failure(reason, "timeout" if reason == _SOURCE_DEADLINE else "budget")
+    budget = _request_budget.get()
+    if budget is not None and budget[3] is not None:
+        budget[3](reason)
 
 
 def can_wait_for_source(seconds: float) -> bool:

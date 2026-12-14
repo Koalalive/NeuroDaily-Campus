@@ -7,12 +7,27 @@ import hashlib
 import json
 from functools import lru_cache
 from importlib.resources import files
+import time
 
 from .workspace_state import runtime_output_dir
 from .digest import DigestResult
 from .geography import locate_items
 from .models import Item
 from .records import normalize_doi, record_ids
+
+
+_CAMPUS_GEO_CACHE_DAYS = 30
+
+
+def _expire_campus_cache(directory):
+    cutoff = time.time() - _CAMPUS_GEO_CACHE_DAYS * 86400
+    try:
+        for path in directory.glob("*.json"):
+            if path.lstat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
 
 def _index(result: DigestResult) -> dict[str, tuple[str, Item]]:
     indexed = {}
@@ -39,7 +54,8 @@ def enrich_geography(result: DigestResult) -> bool:
 
     settings = api_billing.load_settings()
     output = result.config.output if result.config else {}
-    geo_enabled = output.get("geo_enabled", True) if output.get("campus_report") == "live" else settings["geo_enabled"]
+    campus = output.get("campus_report") == "live"
+    geo_enabled = output.get("geo_enabled", True) if campus else settings["geo_enabled"]
     if result.skipped or not result.items or not geo_enabled:
         return False
     cfg = ai_summary.load_cfg()
@@ -52,6 +68,8 @@ def enrich_geography(result: DigestResult) -> bool:
     cache_key = hashlib.sha256(json.dumps([base, model]).encode()).hexdigest()
     cache_dir = runtime_output_dir() / "geography_cache" / cache_key
     concurrency = max(1, min(16, int(settings.get("geo_concurrency") or 4)))
+    if campus:
+        _expire_campus_cache(cache_dir)
     mapped = _index(result)
     # News/policy feeds often carry only a headline. Fetch the article text so the
     # geolocation model can trace the event location instead of leaving it unknown.
@@ -95,7 +113,7 @@ def enrich_geography(result: DigestResult) -> bool:
                 item.extra["last_author_affiliations"] = [{**address, "source": "Europe PMC"} for address in addresses]
 
     def chat(messages, max_tokens):
-        return ai_summary._chat_request(base, model, key, messages, max_tokens, 35,
+        return ai_summary._chat_request(base, model, key, messages, max_tokens, 60 if campus else 35,
                                        purpose="geolocation", run_id=result.history_id or None,
                                        profile=result.config_profile, temperature=0)
 
@@ -103,7 +121,9 @@ def enrich_geography(result: DigestResult) -> bool:
     # its small default for callers that want a bounded preview.
     result.geography = locate_items({key: item for key, (_, item) in mapped.items()}, chat=chat,
                                     cache_dir=cache_dir, max_model_items=400,
-                                    batch_size=6, concurrency=concurrency)
+                                    batch_size=16 if campus else 6,
+                                    concurrency=min(2, concurrency) if campus else concurrency,
+                                    conserve_requests=campus)
     return True
 
 

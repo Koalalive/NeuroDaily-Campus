@@ -159,10 +159,8 @@ def protect_record_markup(html: str) -> str:
     return "".join(fragment.chunks)
 
 
-def protect_report(html: str, language: str, *, feedback: bool = False) -> tuple[str, dict[str, str]]:
-    """Authorize app code by exact content and attach a per-response nonce."""
+def _sanitize_report(html: str, language: str, feedback: bool, nonce: str) -> str:
     trusted, replacements, (previous_graph, graph) = _known_scripts(language)
-    nonce = token_urlsafe(24)
     report = _ReportHTML(nonce, trusted, _REPORT_ASSETS if feedback else set())
     report.feed(html)
     report.close()
@@ -177,8 +175,32 @@ def protect_report(html: str, language: str, *, feedback: bool = False) -> tuple
                   if identifier in report.data_ids and not variants.intersection(report.seen))
     if add:
         output = output.replace("</body>", add + "</body>", 1) if "</body>" in output else output + add
+    return output
+
+
+def _report_headers(nonce: str) -> dict[str, str]:
     policy = (f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; "
               "img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; "
               "base-uri 'none'; object-src 'none'; form-action 'none'; frame-ancestors 'self'")
-    return output, {"Content-Security-Policy": policy, "X-Content-Type-Options": "nosniff",
-                    "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
+    return {"Content-Security-Policy": policy, "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
+
+
+def protect_report(html: str, language: str, *, feedback: bool = False) -> tuple[str, dict[str, str]]:
+    """Authorize app code by exact content and attach a per-response nonce."""
+    nonce = token_urlsafe(24)
+    return _sanitize_report(html, language, feedback, nonce), _report_headers(nonce)
+
+
+def prepare_report(html: str, language: str, *, feedback: bool = False) -> tuple[bytes, ...]:
+    """Sanitize once and retain the positions of the trusted scripts."""
+    marker = token_urlsafe(24)
+    while marker in html:
+        marker = token_urlsafe(24)
+    protected = _sanitize_report(html, language, feedback, marker)
+    return tuple(part.encode("utf-8") for part in protected.split(f'<script nonce="{marker}"'))
+
+
+def render_prepared_report(parts: tuple[bytes, ...]) -> tuple[bytes, dict[str, str]]:
+    nonce = token_urlsafe(24)
+    return f'<script nonce="{nonce}"'.encode("ascii").join(parts), _report_headers(nonce)

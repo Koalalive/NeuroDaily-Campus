@@ -34,6 +34,11 @@ RESEARCH_FIELDS = ("profile", "disciplines", "global_keywords", "sources", "wind
                    "journals", "search")
 
 
+DEFAULT_WINDOW_HOURS = 36
+WINDOW_HOUR_FIELDS = ("daily_paper_hours", "manual_paper_hours", "daily_trials_hours", "trials_hours",
+                      "funding_hours", "news_hours")
+
+
 class ConfigurationChanged(ValueError):
     """The configuration no longer matches the version that was reviewed."""
 
@@ -51,9 +56,8 @@ def research_config(config: Config) -> dict:
 
 
 def windows_with_hours(windows: dict, hours: int) -> dict:
-    override = {key: hours for key in ("daily_paper_hours", "manual_paper_hours", "daily_trials_hours", "trials_hours",
-                                       "funding_hours", "news_hours")}
-    return {**windows, **override, "other_lookback_days": max(1, (hours + 23) // 24)}
+    return {**windows, **dict.fromkeys(WINDOW_HOUR_FIELDS, hours),
+            "other_lookback_hours": hours, "other_lookback_days": max(1, (hours + 23) // 24)}
 
 
 def revision_for(config: Config, path: str | None = None) -> str:
@@ -578,15 +582,7 @@ def DEFAULT_CONFIG() -> Config:
         )) else "funding" if "fda.gov" in url else "news")
         for url in policy_feeds
     }
-    windows = {
-        "daily_paper_hours": 36,
-        "manual_paper_hours": 240,
-        "daily_trials_hours": 36,
-        "trials_hours": 168,
-        "funding_hours": 168,
-        "news_hours": 36,
-        "other_lookback_days": 7,
-    }
+    windows = dict.fromkeys(WINDOW_HOUR_FIELDS, DEFAULT_WINDOW_HOURS)
     journals = JOURNALS()
     return Config(
         profile="neuro",

@@ -1,7 +1,11 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -70,6 +74,51 @@ print(admitted)
             self.assertEqual(completed, [0, 1, 2])
             self.assertEqual(queue.status()["waiting"], 0)
 
+    def test_account_rotation_and_priority_for_waiting_daily_report(self):
+        queue = sjtu_model.RequestQueue(self.directory / "fair.sqlite3")
+        alpha, beta, daily = ("local-" + digit * 32 for digit in "123")
+        now = datetime(2026, 12, 12, 8, 1, tzinfo=timezone(timedelta(hours=8))).timestamp()
+        with patch.object(sjtu_model.time, "time", side_effect=lambda: now):
+            first = queue._enqueue(alpha)
+            self.assertTrue(queue._take(first, 5))
+            queue._release(first)
+            now += .05
+            alice_waiting = queue._enqueue(alpha, tag="a" * 32)
+            bob_waiting = queue._enqueue(beta, tag="b" * 32)
+            self.assertEqual(queue.position(beta, "b" * 32), 1)
+            self.assertEqual(queue.position(alpha, "a" * 32), 2)
+            self.assertIsNone(queue.position(alpha, "b" * 32))
+            with self.assertRaises(sjtu_model.AccountQueueLimit):
+                queue._enqueue(alpha)
+            self.assertFalse(queue._take(alice_waiting, 5))
+            daily_waiting = queue._enqueue(daily, "daily", "c" * 32)
+            self.assertEqual(queue.position(daily, "c" * 32), 1)
+            self.assertFalse(queue._take(bob_waiting, 5))
+            self.assertTrue(queue._take(daily_waiting, 5))
+            queue._release(daily_waiting)
+            self.assertTrue(queue._take(bob_waiting, 5))
+            queue._release(bob_waiting)
+            self.assertTrue(queue._take(alice_waiting, 5))
+            self.assertEqual(queue.status()["used"], 4)
+
+    def test_interactive_budget_counts_every_upstream_call_and_expires(self):
+        queue = sjtu_model.RequestQueue(self.directory / "budget.sqlite3")
+        owner = "local-" + "1" * 32
+        now = 1000.0
+        with patch.object(sjtu_model.time, "time", side_effect=lambda: now):
+            for _ in range(sjtu_model.INTERACTIVE_LIMIT):
+                ticket = queue._enqueue(owner)
+                self.assertTrue(queue._take(ticket, 5))
+                queue._release(ticket)
+            with self.assertRaises(sjtu_model.AccountQueueLimit) as denied:
+                queue._enqueue(owner)
+            self.assertEqual(denied.exception.retry_after, 60)
+            scheduled = queue._enqueue(owner, "daily")
+            self.assertTrue(queue._take(scheduled, 5))
+            queue._release(scheduled)
+            now += 61
+            self.assertTrue(queue._take(queue._enqueue(owner), 5))
+
     def test_managed_provider_is_fixed_and_429_retry_is_queued(self):
         key_file = self.directory / "model.key"
         key_file.write_text("unit-test-only", encoding="utf-8")
@@ -106,6 +155,43 @@ print(admitted)
                 ai_summary._chat_request("https://api.deepseek.com/v1", "wrong", "legacy-configured-key",
                                          [], 32, 5)
             post.assert_not_called()
+
+    def test_report_broker_preserves_and_honors_retry_after(self):
+        endpoint = sjtu_model.BASE_URL + "/chat/completions"
+        limited = httpx.Response(429, headers={"Retry-After": "43", "X-Internal": "discard"},
+                                 json={"error": {"code": "account_model_limit"}})
+        with (patch.object(sjtu_model, "proxy_enabled", return_value=True),
+              patch.object(ai_summary._AI_CLIENT, "post", return_value=limited)):
+            forwarded = campus_sandbox._forward(None, {"messages": []}, 10)
+        self.assertEqual(forwarded, {"status": 429, "body": {"error": {"code": "account_model_limit"}},
+                                     "retry_after": "43"})
+
+        with patch.object(socket, "socket") as connect:
+            connect.return_value.__enter__.return_value.makefile.return_value = BytesIO(
+                json.dumps(forwarded).encode() + b"\n")
+            response = sjtu_model.broker_request("/tmp/fixture.sock", {"messages": []}, 10)
+        self.assertEqual(response.headers["Retry-After"], "43")
+        self.assertNotIn("X-Internal", response.headers)
+
+        ready = httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]},
+                               request=httpx.Request("POST", endpoint))
+        for second in (ready, response):
+            with (
+                self.subTest(second_status=second.status_code),
+                patch.object(sjtu_model, "broker_path", return_value="/tmp/fixture.sock"),
+                patch.object(sjtu_model, "broker_request", side_effect=[response, second]) as request,
+                patch.object(ai_summary.api_billing, "price_for", return_value=None),
+                patch.object(ai_summary.api_billing, "record_call"),
+                patch("time.sleep") as sleep,
+            ):
+                if second.is_success:
+                    reply = ai_summary._chat_request(endpoint, sjtu_model.MODEL, "", [], 32, 10)
+                    self.assertEqual(reply["content"], "OK")
+                else:
+                    with self.assertRaises(httpx.HTTPStatusError):
+                        ai_summary._chat_request(endpoint, sjtu_model.MODEL, "", [], 32, 10)
+                sleep.assert_called_once_with(43)
+                self.assertEqual(request.call_count, 2)
 
     @unittest.skipUnless(os.name == "posix", "Unix model broker requires a Unix socket")
     def test_broker_keeps_the_server_key_out_of_the_worker_payload(self):

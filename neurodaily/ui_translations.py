@@ -47,6 +47,7 @@ Webhook 地址无法解析或指向受限制的网络。|The webhook address cou
 日报生成后自动打开。AI 摘要和投递会继续处理。|The report opens when it is ready. AI summary and delivery continue in the background.|Готовая сводка откроется автоматически. ИИ-резюме и отправка выполняются в фоне.
 临时覆盖时间范围（小时，可选）|Override the search window for this run (hours, optional)|Задать интервал для этого запуска (часы, необязательно)
 留空使用已保存的设置|Leave blank to use saved settings|Оставьте пустым, чтобы использовать сохранённые настройки
+各来源默认检索最近 36 小时。填写小时数可临时覆盖本次检索的时间范围。|All sources default to the last 36 hours. Enter a number of hours to override the window for this run.|По умолчанию все источники используют последние 36 часов. Введите число часов, чтобы изменить интервал для этого запуска.
 例如填 36，把本次论文、试验、融资和新闻的窗口设为最近 36 小时。|Enter 36 to look for papers, trials, funding and news from the last 36 hours.|Например, 36 — поиск публикаций, исследований, финансирования и новостей за последние 36 часов.
 返回设置|Back to settings|К настройкам
 开始检索|Start search|Начать поиск
@@ -149,6 +150,7 @@ AI 摘要|AI summary|ИИ-резюме
 导出已保存的配置|Export saved configuration|Экспорт сохранённой конфигурации
 导入配置文件|Import configuration|Импорт конфигурации
 确认导入|Confirm import|Подтвердить импорт
+打开检索配置助手|Open profile assistant|Открыть помощник по настройке профиля
 检索配置版本历史|Profile revision history|История версий профиля
 恢复会创建一条新版本，保留应用设置。|Restoring creates a new research revision and preserves app settings.|Восстановление создаёт версию профиля и сохраняет настройки приложения.
 加载更早版本|Load older revisions|Загрузить более ранние версии

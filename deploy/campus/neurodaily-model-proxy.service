@@ -1,0 +1,22 @@
+[Unit]
+Description=NeuroDaily Campus SJTU Model Proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=neurodaily-campus
+Group=neurodaily-campus
+Environment=NEURODAILY_SJTU_API_KEY_FILE=/var/lib/neurodaily-campus/secrets/sjtu-api.key
+LoadCredential=neurodaily-model-queue:/etc/neurodaily-campus/model-queue.key
+ExecStart=/opt/neurodaily-campus/current/.venv/bin/python -m uvicorn neurodaily.sjtu_proxy:from_environment --factory --host 127.0.0.1 --port 18091 --no-access-log --no-proxy-headers
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/neurodaily-campus/secrets
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

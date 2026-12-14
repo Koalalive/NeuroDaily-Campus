@@ -65,26 +65,32 @@ def _formal_report(run_id: int, profile: str | None) -> dict | None:
     return row
 
 
+def report_controls(path: Path, profile: str | None, run_id: int | None, *, campus: bool = False) -> str:
+    if run_id is None or not (row := _formal_report(run_id, profile)):
+        return ""
+    task_path = (row.get("task") or {}).get("report_file")
+    if path.name != row["report_path"] or (task_path and Path(task_path).resolve() != path.resolve()):
+        return ""
+    revision = row["report_revision"] or 1
+    enriching = ' data-enriching="true"' if row["report_enriching"] and not row.get("task") else ""
+    diagnostic_sources = ""
+    if campus:
+        names = escape(json.dumps(sorted(_source_evidence(row)), ensure_ascii=False), quote=True)
+        diagnostic_sources = f' data-diagnostic-sources="{names}"'
+    return (f'<div id="nd-report-feedback" data-run-id="{run_id}" data-revision="{revision}"'
+            f'{enriching}{diagnostic_sources} hidden></div>'
+            f'<script src="{ASSET_URL}" defer></script>')
+
+
 def attach_controls(html: str, path: Path, profile: str | None, *, compact=None,
                     campus_run_id: int | None = None) -> tuple[str, bool]:
     """Add local application code only when the file matches formal history."""
     run_id = campus_run_id if campus_run_id is not None else report_run_id(html)
-    if run_id is None or not (row := _formal_report(run_id, profile)):
-        return html, False
-    task_path = (row.get("task") or {}).get("report_file")
-    if path.name != row["report_path"] or (task_path and Path(task_path).resolve() != path.resolve()):
+    controls = report_controls(path, profile, run_id, campus=campus_run_id is not None)
+    if not controls:
         return html, False
     if compact is not None:
         html = compact(run_id)
-    revision = row["report_revision"] or 1
-    enriching = ' data-enriching="true"' if row["report_enriching"] and not row.get("task") else ""
-    diagnostic_sources = ""
-    if campus_run_id is not None:
-        names = escape(json.dumps(sorted(_source_evidence(row)), ensure_ascii=False), quote=True)
-        diagnostic_sources = f' data-diagnostic-sources="{names}"'
-    controls = (f'<div id="nd-report-feedback" data-run-id="{run_id}" data-revision="{revision}"'
-                f'{enriching}{diagnostic_sources} hidden></div>'
-                f'<script src="{ASSET_URL}" defer></script>')
     if "</body>" not in html:
         return html, False
     return html.replace("</body>", controls + "</body>", 1), True

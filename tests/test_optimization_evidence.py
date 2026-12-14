@@ -75,7 +75,9 @@ class OptimizationEvidenceTests(TestCase):
         result = verify_candidate(snapshot, baseline, candidate)
         self.assertFalse(result["eligible"])
         self.assertIn("source_endpoint_not_preapproved", result["reasons"])
-        self.assertIn("no_positive_relevance_judgment_in_window", result["reasons"])
+        self.assertNotIn("no_positive_relevance_judgment_in_window", result["reasons"])
+        self.assertEqual(result["needed"], [])
+        self.assertEqual(result["metrics"], {})
         self.assertEqual(mocked_fetch.call_count, 4)
 
     @patch("neurodaily.optimization_evidence._fetch", side_effect=_fetch)
@@ -91,6 +93,28 @@ class OptimizationEvidenceTests(TestCase):
         self.assertTrue(result["eligible"])
         self.assertEqual(result["delta"]["recall"], 0)
         self.assertEqual(result["added"], [])
+
+    def test_source_failure_blocks_only_trials_that_change_that_source(self):
+        def fetch(config, name, start, end, *, broad=False):
+            if name == "openalex":
+                return [], {"status": "limited", "coverage": "partial", "captured": 0, "request_count": 1}
+            return _fetch(config, name, start, end, broad=broad)
+
+        baseline = _one_source()
+        baseline.sources["openalex"] = {"enabled": True}
+        candidate = Config.from_dict(baseline.to_dict())
+        candidate.search = {"query": "TI=attention OR TI=memory"}
+        with patch("neurodaily.optimization_evidence._fetch", side_effect=fetch):
+            capture = capture_evidence(baseline, today=date(2026, 11, 24), max_sources=2,
+                                       extra_sources=["pubmed", "openalex"])
+            blocked = evaluate_candidate(capture, baseline, candidate)
+            self.assertEqual(blocked["reasons"], ["changed_source_unavailable"])
+            self.assertEqual(blocked["details"]["unavailable_changed_sources"], ["openalex"])
+            candidate.search = dict(baseline.search)
+            candidate.sources["pubmed"]["max_results"] = 10
+            local = evaluate_candidate(capture, baseline, candidate)
+        self.assertEqual(local["reasons"], ["no_positive_relevance_judgment_in_window"])
+        self.assertTrue(local["needed"])
 
     def test_development_uses_native_source_quotas_with_same_frozen_baseline(self):
         def fetch(config, name, start, end, *, broad=False):

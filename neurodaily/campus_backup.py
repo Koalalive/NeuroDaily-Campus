@@ -24,6 +24,16 @@ def _sqlite_check(database):
         raise ValueError("A snapshot database did not pass the integrity check")
 
 
+def _remove_ephemeral_credentials(database):
+    tables = {row[0] for row in database.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    database.execute("PRAGMA secure_delete=ON")
+    with database:
+        if "sessions" in tables:
+            database.execute("DELETE FROM sessions")
+        if "password_resets" in tables:
+            database.execute("DELETE FROM password_resets")
+
+
 def _snapshot(data: Path, destination: Path):
     for folder, directories, files in os.walk(data):
         source = Path(folder)
@@ -43,6 +53,8 @@ def _snapshot(data: Path, destination: Path):
                     with (closing(sqlite3.connect(original.as_uri() + "?mode=ro", uri=True)) as online,
                           closing(sqlite3.connect(copied)) as offline):
                         online.backup(offline)
+                        if source == data and name == "accounts.sqlite3":
+                            _remove_ephemeral_credentials(offline)
                         _sqlite_check(offline)
                     copied.chmod(0o600)
                 else:

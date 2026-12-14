@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import httpx
 import re
 from datetime import date as _date
 from html import escape as _escape
@@ -135,15 +134,13 @@ def translate_events(events: list[dict], lang: str, d=None) -> list[dict]:
         prompt = ("Translate each JSON object's title/text/body into " + name +
                   ". Keep all facts, numbers, names and dates unchanged. "
                   "Return ONLY a JSON array with the same keys, no markdown.")
-        r = httpx.post(cfg.get("base_url", ai_summary.DEFAULT_CFG["base_url"]).rstrip("/") + "/chat/completions",
-                       headers={"Authorization": f"Bearer {secret}"},
-                       json={"model": cfg.get("model", "deepseek-chat"), "temperature": 0.2,
-                             "max_tokens": 3000,
-                             "messages": [{"role": "system", "content": prompt},
-                                          {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]},
-                       timeout=120)
-        r.raise_for_status()
-        txt = (r.json()["choices"][0]["message"]["content"] or "").strip()
+        message = ai_summary._chat_request(
+            cfg["base_url"], cfg["model"], secret,
+            [{"role": "system", "content": prompt},
+             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            3000, 120, purpose="milestone_translation", temperature=0.2,
+        )
+        txt = (message["content"] or "").strip()
         txt = re.sub(r"^```(?:json)?\s*", "", txt)
         txt = re.sub(r"\s*```$", "", txt).strip()
         m = re.search(r"\[[\s\S]*\]", txt)

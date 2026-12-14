@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NeuroDaily · 检索配置助手</title>
+<style>
+:root{--bg:#090a0c;--panel:#0e1013;--panel2:#121419;--accent:#c8a96b;--accent-hover:#ddc183;--accent2:#8da7a1;--text:#ece9e2;--muted:#979791;--border:rgba(255,255,255,.10);--field:#69655b;--serif:"Source Serif 4","Iowan Old Style","Noto Serif CJK SC","Songti SC",Georgia,serif}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:radial-gradient(70% 80% at 15% 0%,#17171a 0,transparent 70%),var(--bg);color:var(--text);font:16px/1.7 var(--serif)}
+.wrap{max-width:1100px;margin:0 auto;padding:22px 20px 26px;display:flex;gap:20px;height:100vh}
+.chat{flex:1;display:flex;flex-direction:column;min-width:0}
+.masthead{display:flex;align-items:baseline;gap:14px;padding-bottom:14px;border-bottom:1px solid var(--border);margin-bottom:16px}
+.masthead h1{margin:0;font-size:1.35rem;font-weight:600;color:var(--text);letter-spacing:.01em}
+.masthead .brand{color:var(--accent);font-weight:700}
+.masthead .mode{color:var(--muted);font-size:.82rem;margin-left:auto}
+#log{flex:1;overflow:auto;padding:6px 2px}
+.msg{margin:14px 0;white-space:pre-wrap;word-break:break-word;line-height:1.7}
+.msg.u{color:var(--accent)}
+.msg.a{color:var(--text)}
+.msg.sys{color:var(--muted);font-size:.9rem;border-left:2px solid var(--accent);padding:10px 12px;background:var(--panel);border-radius:0}
+.msg .txt{display:inline}
+.compose{display:flex;gap:10px;padding-top:14px;border-top:1px solid var(--border);margin-top:12px}
+textarea{flex:1;min-width:0;background:var(--panel2);border:1px solid var(--field);color:var(--text);border-radius:0;padding:10px 12px;resize:none;font:inherit;line-height:1.7}
+textarea:focus{outline:none;border-color:var(--accent)}
+button{background:var(--accent);border:1px solid var(--accent);color:#15120b;border-radius:0;padding:9px 16px;font:inherit;font-weight:600;cursor:pointer}
+button:hover:not(:disabled){background:var(--accent-hover)}
+button:disabled{opacity:.45;cursor:default}
+.side{width:300px;flex:none;display:flex;flex-direction:column;gap:14px}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:0;padding:16px}
+.card h2{margin:0 0 8px;font-size:1.0rem;color:var(--accent);font-weight:600}
+#review-content{max-height:min(45vh,420px);overflow:auto;font-size:.85rem}
+#review-content details{border-top:1px solid var(--border);padding:.45rem 0}
+#review-content summary{cursor:pointer;color:var(--accent)}
+#review-content pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--panel2);padding:.45rem}
+#review-content label{display:block;margin:0 0 .65rem}
+#review-content input{accent-color:var(--accent);margin-right:.4rem}
+.small{color:var(--muted);font-size:.85rem}
+.btn2{background:transparent;color:var(--accent);border:1px solid var(--field);width:100%;margin-top:8px}
+.btn2:hover:not(:disabled){border-color:var(--accent);background:var(--panel2)}
+.compose .btn2{width:auto;margin-top:0}
+.compose button{white-space:nowrap}
+#draft{margin:0;overflow-wrap:anywhere}
+.progress{margin-top:10px;display:flex;align-items:center;gap:10px}
+.progress .bar{position:relative;flex:1;height:4px;background:var(--panel2);border:1px solid var(--border);overflow:hidden}
+.progress .bar:after{content:"";position:absolute;top:0;left:-40%;width:40%;height:100%;background:var(--accent);animation:slide 1.1s infinite linear}
+@keyframes slide{from{left:-40%}to{left:100%}}
+#st{color:var(--accent);font-size:.85rem;min-height:20px;overflow-wrap:anywhere}
+#st.done{color:var(--accent2)}
+/* dark, UI-matched scrollbars */
+html{scrollbar-color:#2b2e35 #0b0c0e;scrollbar-width:thin}
+*::-webkit-scrollbar{width:10px;height:10px}
+*::-webkit-scrollbar-track{background:#0b0c0e}
+*::-webkit-scrollbar-thumb{background:#2b2e35;border:2px solid #0b0c0e;border-radius:0}
+*::-webkit-scrollbar-thumb:hover{background:var(--accent)}
+*::-webkit-scrollbar-corner{background:#0b0c0e}
+@media(max-width:860px){.wrap{flex-direction:column;height:auto}.side{width:auto}}
+@media(max-width:560px){.compose{flex-wrap:wrap}.compose textarea{flex-basis:100%}}
+</style>
+<script src="/assistant/api/app.js?v=8" defer></script>
+</head>
+<body>
+<div class="wrap">
+  <section class="chat">
+    <div class="masthead"><span class="brand">NeuroDaily</span><h1>检索配置助手</h1><span class="mode" id="mode">新会话</span></div>
+    <div id="log"><div class="msg sys">告诉我你想跟踪的研究主题或学者，我会和你一起确定检索范围、信息源与筛选条件，最后导出可一键导入的配置。</div></div>
+    <div class="compose">
+      <textarea id="t" rows="2" maxlength="8000" placeholder="例如：追踪脑机接口论文，用 PubMed，保留默认 36 小时时间窗"></textarea>
+      <button id="generate-json" type="button">生成 JSON</button>
+      <button class="btn2" id="s" type="button">讨论</button>
+      <button id="cancel-turn" type="button" hidden>取消本轮</button>
+    </div>
+    <div class="progress"><div class="bar" id="bar" hidden></div><div id="st" class="small"></div></div>
+  </section>
+  <aside class="side">
+    <div class="card" id="review" hidden>
+      <h2 id="review-title"></h2>
+      <div id="review-content"></div>
+      <button class="btn2" id="review-download" type="button" hidden>下载 JSON</button>
+      <button class="btn2" id="review-confirm" type="button" disabled></button>
+      <button class="btn2" id="review-dismiss" type="button"></button>
+    </div>
+    <div class="card">
+      <h2>配置草案</h2>
+      <p id="draft" role="status">正在加载草案…</p>
+    </div>
+    <div class="card">
+      <h2>操作</h2>
+      <button class="btn2" id="check-topic" disabled>核查主题配置</button>
+      <button class="btn2" id="check-scholar" disabled>核查学者配置</button>
+      <button class="btn2" id="exp" disabled>一键导出配置 JSON</button>
+      <button class="btn2" id="imp" disabled>应用到当前检索配置</button>
+      <button class="btn2" id="end">结束会话</button>
+    </div>
+  </aside>
+</div>
+</body>
+</html>

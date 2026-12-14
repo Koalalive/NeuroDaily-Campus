@@ -34,7 +34,26 @@ sudo install -o neurodaily-campus -g neurodaily-campus -m 0600 /dev/null \
 sudoedit /var/lib/neurodaily-campus/secrets/sjtu-api.key
 ```
 
-密钥文件只填实际的交大模型 API Key 一行。校园版从该文件读取模型凭据，并统一调用交大的 `deepseek-chat`。模型队列按滚动 60 秒分配最多 20 个请求，用于摘要、地理定位、主题标注和试跑优化。沙箱检索通过私有 Unix 套接字连接模型网关，密钥保留在网关进程。暂时不接入模型时，可从环境配置里删去密钥文件变量，基础检索可以独立运行。
+密钥文件只填实际的交大模型 API Key 一行。模型代理读取密钥，校园版通过 `NEURODAILY_SJTU_PROXY=1` 使用代理。独立的 OpenCode 助手将其模型基础地址指向 `http://127.0.0.1:18091/v1`。日报摘要、地理定位、主题标注、工作台和助手共用滚动 60 秒最多 20 次请求的队列。沙箱检索通过私有 Unix 套接字连接校园版转发器。
+
+```bash
+sudo install -m 0644 deploy/campus/neurodaily-model-proxy.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now neurodaily-model-proxy
+curl -fsS http://127.0.0.1:18091/health
+```
+
+上游返回限流时，代理按 `Retry-After` 暂停发出新请求，并在等待预算内重试一次。超出 90 秒排队预算或队列满时返回 `503` 和 `Retry-After`。模型响应超时返回 `504`。代理只监听回环地址。独立运行基础检索时可在校园版环境文件中移除 `NEURODAILY_SJTU_PROXY`。
+
+在校园主机上实时查看 60 秒窗口内的请求数、排队和执行中的请求，以及每次上游调用的模型、队列、状态码和耗时。
+
+```bash
+sudo install -m 0755 scripts/watch_model_proxy.py /usr/local/bin/neurodaily-model-watch
+sudo neurodaily-model-watch
+sudo neurodaily-model-watch --once --lines 20
+```
+
+实时模式在计数变化时更新，按 Ctrl+C 退出。日志只记录请求元数据，涵盖部署监控后的调用。
 
 ## 3. 建立 HTTPS 入口
 
@@ -57,6 +76,25 @@ sudo systemctl reload nginx
 
 环境文件中的 `NEURODAILY_CAMPUS_ORIGIN` 与浏览器的完整 HTTPS 源一致，且没有尾部斜线。Nginx 将流量代理至 `127.0.0.1:8041`；云防火墙按计划的可访问网络开放 443，应用端口保持在回环地址。使用本地账号时部署即支持注册。需要切换 jAccount 时，先在学校平台获得应用凭据并登记 `/auth/callback`，再设置认证模式和客户端环境变量。
 
+### 检索配置助手
+
+使用 [独立助手服务](../deploy/campus/neurodaily-assistant-restricted.service)，为它创建独立系统账号
+`neurodaily-assistant`，并用 `neurodaily-campus` 组共享 Unix 套接字访问权限。将仓库中的
+`deploy/campus/assistant/` 完整安装到管理员所有的只读目录，保留 `skills/` 下两个校验脚本的相对路径。
+示例服务使用 `/opt/neurodaily-assistant/current`。启动前，确保助手账号能读取该目录和校园版虚拟环境。
+校验脚本的 SHA-256 固定在 `engine_app.py` 中，升级脚本时需要同步更新并复测。助手启动依赖 Linux bubblewrap
+用户命名空间和既有模型代理。
+
+校园版主服务设置 `NEURODAILY_ASSISTANT_SOCKET=/run/neurodaily-assistant/assistant.sock`。
+浏览器经主服务的登录校验访问助手，Nginx 将 `/assistant/` 转发至主服务。升级自旧版时，
+移除直连旧助手的 `/nd-stream/` 转发。草案保存在助手专属状态目录，正式检索配置仍由主服务
+在用户点击应用后写入。
+
+模型队列身份由主服务、助手和模型代理通过 systemd 同一份
+`neurodaily-model-queue` 凭据确认。首次启用前，在私有的
+`/etc/neurodaily-campus/model-queue.key` 生成至少 32 字节的随机值，并设为管理员独占读取。
+三个服务通过 `LoadCredential` 读取凭据。这个值只用于本机队列授权，独立于交大 API Key。
+
 Nginx 对登录、注册和共享链接兑换的 POST 请求分别应用来源地址和站点总量限制。共享出口较多的校园可以在 server 片段中临时启用 `limit_req_dry_run on;`，观察日志后再执行限流。保持应用端口仅监听回环，防火墙允许校园 HTTPS 和经核验的 SSH 管理路径。
 
 ## 4. 部署验收与更新
@@ -68,7 +106,7 @@ curl --cacert /path/to/trusted-ca.pem -I https://192.0.2.10/
 ss -ltn
 ```
 
-在设备上打开 HTTPS 页面后创建测试账号。首次进入设置时，默认选中北京时间 08:00 定时检索。保存后才开始调度。检查手动检索、运行历史、主题景观和检索配置优化工作台。启用 AI 地理定位后，新日报使用检索记录及公开元数据补全地点。
+在设备上打开 HTTPS 页面后创建测试账号。首次进入设置时，默认选中北京时间 08:00 定时检索。保存后才开始调度。检查手动检索、运行历史、主题景观和检索配置优化工作台。启用 AI 地理定位后，新日报使用检索记录及公开元数据补全地点。相同定位证据可复用该账号最近 30 天的缓存，待定位的条目按输入长度分批，每批最多 16 条。代理排队超时后，缺少其他可用定位证据的条目保留待定位状态。
 
 设置页和运行页显示排程状态、下次执行和上次结果。已接收的检索任务写入 SQLite，重启后沿用原任务编号和配置。已排入或已尝试的前一天定时任务可在北京时间 06:00 前补跑，且在当天计划到期前处理。取到执行槽后再次核对时限，超时的任务会记录原因。重试沿用同一份日报，每次尝试及其耗时分别显示在运行历史中。若增强阶段超时，已发布的基础日报会显示部分完成。
 
@@ -93,7 +131,18 @@ sudo -u neurodaily-campus env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 
 更新前备份 `/var/lib/neurodaily-campus`，保留旧的代码与虚拟环境。将新版本安装在独立版本目录，完成验收后将服务指向新环境再重启。服务启动失败时切回旧版本。可使用隔离压测脚本评估新主机，见[压力测试](CAMPUS_LOAD_TEST.md)。
 
-## 5. 加密备份与恢复
+## 5. 本地账号密码管理
+
+用户登录后可从控制台打开「修改密码」。忘记密码时，用户向管理员验证身份，由管理员通过私密渠道交付一次性重置码。管理员在服务主机上使用校园版账户签发重置码：
+
+```bash
+sudo -u neurodaily-campus /opt/neurodaily-campus/current/.venv/bin/python \
+  -m neurodaily.campus_accounts --data-dir /var/lib/neurodaily-campus/data USERNAME
+```
+
+重置码 15 分钟内有效，签发新码会作废旧码。用户可从登录页进入「忘记密码」，输入用户名、重置码和新密码。修改或重置密码会注销该账号的所有设备。正常登录的会话最长有效 8 小时，可跨服务重启继续使用。
+
+## 6. 加密备份与恢复
 
 在管理设备上使用 OpenSSL 3 生成专用备份证书和私钥。只将证书发到云主机，私钥存放在独立的受保护位置。
 
@@ -105,7 +154,7 @@ openssl req -x509 -newkey rsa:3072 -nodes -days 1825 -subj '/CN=NeuroDaily Campu
 
 将证书安装为 `/etc/neurodaily-campus/backup-recipient.pem`。创建 `/var/backups/neurodaily-campus`，限制为 root 和专用拉取组可访问。在 `/etc/neurodaily-campus/backup.env` 中设置 `NEURODAILY_BACKUP_PYTHON`，值为校园版虚拟环境的 Python 绝对路径。安装并启用 `deploy/campus/neurodaily-campus-backup.service` 和 `deploy/campus/neurodaily-campus-backup.timer`。可单独启动一次备份服务验证安装。服务器每天北京时间 02:30 留一份加密备份，保留最近 14 份。
 
-备份包含账号、邀请码、配置、队列、历史和日报。SQLite 使用在线备份。校方模型密钥与 TLS 私钥需要由各自管理方单独保管。独立管理设备可定时执行以下命令拉取加密副本，验证传输哈希并保留最近 30 份。
+备份包含账号、邀请码、配置、队列、历史和日报。SQLite 使用在线备份。备份会清除副本中的登录会话和密码重置码，恢复后用户重新登录。校方模型密钥与 TLS 私钥需要由各自管理方单独保管。独立管理设备可定时执行以下命令拉取加密副本，验证传输哈希并保留最近 30 份。
 
 ```bash
 bash deploy/campus/pull-backups.sh campus-admin@example.test /path/to/private/archive

@@ -6,6 +6,7 @@ from importlib.resources import files
 import json
 
 from ..models import Item
+from ..search import _literal
 from ._discovery import fixed_bounds
 from .http import record_candidates, record_query
 
@@ -36,6 +37,8 @@ def fetch(config, logger=None) -> list[Item]:
     limit = max(1, int(opts.get("max_results", 50)))
     profiles = {"neuro", "oncology", "critical-care"}
     profile = (opts.get("query") or config.profile).casefold().strip()
+    keywords = opts.get("filter_keywords")
+    keywords = [term for term in keywords if isinstance(term, str) and term.strip()] if isinstance(keywords, list) else []
     out = []
     for row in rows:
         if not isinstance(row, dict):
@@ -54,6 +57,8 @@ def fetch(config, logger=None) -> list[Item]:
                 deadlines.append({"label": str(deadline.get("label") or "截止"), "date": day.isoformat()})
         name = str(row.get("name") or "").strip()
         if not name:
+            continue
+        if keywords and not any(_literal(term, name + " " + str(row.get("full") or "")) for term in keywords):
             continue
         days = (start - today).days
         when = "正在召开" if days <= 0 else f"还有 {days} 天"

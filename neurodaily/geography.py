@@ -23,6 +23,7 @@ _MAX_MODEL_ITEMS = 24
 _MAX_MODEL_ROWS = _BATCH_SIZE * 4
 _MAX_EVIDENCE = 300
 _MAX_RESPONSE = 16_000
+_CAMPUS_BATCH_BYTES = 20_000
 _ABBREVIATIONS = {
     "US": ("U.S.", "U.S.A.", "USA", "US", "United States of America"),
     "GB": ("UK", "U.K.", "Great Britain", "England", "Scotland", "Wales", "Northern Ireland"),
@@ -414,11 +415,13 @@ def _validate(row, candidate, names: _CountryNames) -> dict | None:
     return result
 
 
-def _cache_path(cache_dir, candidate) -> Path | None:
-    if cache_dir is None:
-        return None
+def _candidate_key(candidate) -> str:
     payload = json.dumps([_CACHE_VERSION, candidate], ensure_ascii=False, sort_keys=True)
-    return Path(cache_dir) / (hashlib.sha256(payload.encode("utf-8")).hexdigest() + ".json")
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _cache_path(cache_dir, candidate) -> Path | None:
+    return Path(cache_dir) / (_candidate_key(candidate) + ".json") if cache_dir is not None else None
 
 
 def _read_cache(path: Path | None, candidate, names) -> list[dict] | None:
@@ -484,16 +487,16 @@ def _extract_batch(chat, batch, names: _CountryNames):
         {"role": "user", "content": json.dumps([{"id": key, **candidate}
                                                 for key, (_, candidate) in source.items()], ensure_ascii=False)},
     ]
+    message = chat(messages, max(4000, len(batch) * 450))
     try:
-        message = chat(messages, 4000)
         content = _clean(message.get("content"))
-        if len(content) > _MAX_RESPONSE:
+        if message.get("finish_reason") == "length" or len(content) > max(_MAX_RESPONSE, len(batch) * 2000):
             return None
         fenced = re.fullmatch(r"\x60{3}(?:json)?\s*(.*?)\s*\x60{3}", content, flags=re.S | re.I)
         rows = json.loads(fenced[1] if fenced else content)
-        if not isinstance(rows, list) or len(rows) > _MAX_MODEL_ROWS:
+        if not isinstance(rows, list) or len(rows) > max(_MAX_MODEL_ROWS, len(batch) * 4):
             return None
-    except Exception:
+    except (AttributeError, TypeError, ValueError):
         return None
 
     found = {item_id: [] for item_id, _ in batch}
@@ -511,10 +514,24 @@ def _extract_batch(chat, batch, names: _CountryNames):
     return found, malformed
 
 
+def _bounded_batches(pending, batch_size):
+    batch = []
+    size = 2
+    for pair in pending:
+        candidate_size = len(json.dumps(pair[1], ensure_ascii=False).encode("utf-8")) + 24
+        if batch and (len(batch) >= batch_size or size + candidate_size > _CAMPUS_BATCH_BYTES):
+            yield batch
+            batch, size = [], 2
+        batch.append(pair)
+        size += candidate_size
+    if batch:
+        yield batch
+
+
 def locate_items(items: dict[str, Item], *, chat=None, cache_dir=None,
                  max_model_items: int = _MAX_MODEL_ITEMS,
                  batch_size: int = _BATCH_SIZE,
-                 concurrency: int = 4) -> dict:
+                 concurrency: int = 4, conserve_requests: bool = False) -> dict:
     """Map structured locations and optional model evidence to labelled report points."""
     if not items:
         return {"places": [], "unknown": []}
@@ -524,6 +541,8 @@ def locate_items(items: dict[str, Item], *, chat=None, cache_dir=None,
     mapped = set()
     pending = []
     deferred = set()
+    representatives = {}
+    duplicates = {}
 
     def add(rows):
         for row in rows:
@@ -535,9 +554,9 @@ def locate_items(items: dict[str, Item], *, chat=None, cache_dir=None,
             mapped.add(row["id"])
 
     def add_model(item_id, rows):
-        add(_place(names.countries, {"id": item_id, **row}, method="model",
+        add(_place(names.countries, {"id": target, **row}, method="model",
                    city=_unique_city(row["evidence"], row["country"], row.get("city")) if row.get("city") else None)
-            for row in rows)
+            for target in (item_id, *duplicates.get(item_id, ())) for row in rows)
 
     for item_id, item in items.items():
         metadata = _metadata(item_id, item, names)
@@ -547,37 +566,56 @@ def locate_items(items: dict[str, Item], *, chat=None, cache_dir=None,
         candidate = _candidate(item, metadata, names)
         if candidate is None:
             continue
+        if conserve_requests:
+            key = _candidate_key(candidate)
+            if key in representatives:
+                duplicates.setdefault(representatives[key], []).append(item_id)
+                continue
         cached = _read_cache(_cache_path(cache_dir, candidate), candidate, names)
         if cached is None:
+            if conserve_requests:
+                representatives[key] = item_id
             pending.append((item_id, candidate))
         else:
             add_model(item_id, cached)
 
     if len(pending) > max_model_items:
-        prioritized = sorted(pending, key=lambda pair: (pair[0] in mapped,
-                                                        "last_author_institution" not in pair[1]["roles"]))
+        prioritized = sorted(pending, key=lambda pair: (
+            all(target in mapped for target in (pair[0], *duplicates.get(pair[0], ()))),
+            "last_author_institution" not in pair[1]["roles"],
+        ))
         keep = {item_id for item_id, _ in prioritized[:max_model_items]}
         deferred.update(item_id for item_id, _ in pending if item_id not in keep)
         pending = [pair for pair in pending if pair[0] in keep]
+
     def resolve(batch):
-        response = _extract_batch(chat, batch, names)
+        try:
+            response = _extract_batch(chat, batch, names)
+        except Exception:
+            if conserve_requests:
+                return None
+            response = None
         if response is None and len(batch) > 1:
-            # Long batches can exhaust the model's visible-output budget while
-            # still returning HTTP 200. Isolate those records instead of
-            # reporting the whole batch as unlocatable.
+            # Split malformed campus output once. A transport error above
+            # already exhausted the shared proxy's retry or wait budget.
             found, malformed = {}, set()
-            for pair in batch:
-                retry = _extract_batch(chat, [pair], names)
+            mid = len(batch) // 2
+            parts = (batch[:mid], batch[mid:]) if conserve_requests else ([pair] for pair in batch)
+            for part in parts:
+                try:
+                    retry = _extract_batch(chat, part, names)
+                except Exception:
+                    retry = None
                 if retry is None:
-                    malformed.add(pair[0])
+                    malformed.update(item_id for item_id, _ in part)
                 else:
                     found.update(retry[0])
                     malformed.update(retry[1])
             return found, malformed
         return response
 
-    batches = [pending[start:start + batch_size]
-               for start in range(0, len(pending), batch_size)]
+    batches = (list(_bounded_batches(pending, batch_size)) if conserve_requests else
+               [pending[start:start + batch_size] for start in range(0, len(pending), batch_size)])
     responses = [None] * len(batches)
     workers = max(1, min(int(concurrency or 1), 16, len(batches)))
     if workers > 1:
@@ -607,6 +645,7 @@ def locate_items(items: dict[str, Item], *, chat=None, cache_dir=None,
             fallback = _publisher_place(item_id, item)
             if fallback:
                 add([fallback])
+    deferred.update(duplicate for item_id in tuple(deferred) for duplicate in duplicates.get(item_id, ()))
     deferred.difference_update(mapped)
     study_sites = {place["id"] for place in places if place["role"] == "study_site"}
     places = [place for place in places

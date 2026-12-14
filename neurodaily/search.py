@@ -13,10 +13,12 @@ FIELDS = {
     "SO": "journal", "ISSN": "ISSN", "MH": "MeSH", "DT": "publication type",
     "CAT": "category", "PY": "publication year", "PD": "publication date",
 }
-QUERY_VERSION = 1
+QUERY_VERSION = 2
 _TOKEN = re.compile(r'"(?:[^"\\]|\\["\\])*"|[^\s"()=]+|[()=]')
 _OPERATORS = {"AND", "OR", "NOT"}
 _WORD = re.compile(r"\w+", re.UNICODE)
+_HAN = r"\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002ebef\U00030000-\U000323af"
+_NON_HAN_WORD = re.compile(rf"[^\W{_HAN}]")
 _ISSN = re.compile(r"\d{4}-?\d{3}[\dXx]")
 
 
@@ -237,8 +239,10 @@ def _literal(value: str, candidate: str) -> bool:
     value = _text(value)
     if not value:
         return False
-    start = r"(?<!\w)" if value[0].isalnum() or value[0] == "_" else ""
-    end = r"(?!\w)" if value[-1].isalnum() or value[-1] == "_" else ""
+    # Chinese text usually has no spaces between words. Keep word boundaries
+    # for other scripts so EEG matches 基于EEG的研究 without matching sEEG.
+    start = f"(?<!{_NON_HAN_WORD.pattern})" if _NON_HAN_WORD.fullmatch(value[0]) else ""
+    end = f"(?!{_NON_HAN_WORD.pattern})" if _NON_HAN_WORD.fullmatch(value[-1]) else ""
     return re.search(start + re.escape(value) + end, _text(candidate)) is not None
 
 

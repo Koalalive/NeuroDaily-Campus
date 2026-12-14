@@ -138,6 +138,7 @@ html { color-scheme: dark; scrollbar-color: #3a4352 #0b0b0c; scrollbar-width: th
       <button type="button" onclick="document.getElementById('profile_file').click()">导入配置文件</button>
       <input id="profile_file" type="file" accept=".json,application/json" hidden onchange="previewProfileFile(this)">
       <button id="apply_profile" type="button" hidden onclick="applyProfileFile()">确认导入</button>
+      <a data-campus-only id="profile_assistant_link" href="/profile-assistant/" target="_blank" rel="noopener noreferrer">打开检索配置助手</a>
     </div>
     <p class="desc">分享学科、检索规则、期刊和数据源设置。邮件、Webhook 和本机路径由各自设备管理。</p>
     <p id="profile_import_status" role="status" aria-live="polite"></p>
@@ -960,9 +961,9 @@ function render(){
   el('otd_lang').value = otd.lang || 'zh';
   var w = BASE.windows || {};
   el('win_daily').value = (w.daily_paper_hours != null ? w.daily_paper_hours : 36);
-  el('win_manual').value = (w.manual_paper_hours != null ? w.manual_paper_hours : 240);
+  el('win_manual').value = (w.manual_paper_hours != null ? w.manual_paper_hours : 36);
   el('win_daily_trials').value = (w.daily_trials_hours != null ? w.daily_trials_hours : 36);
-  el('win_trials').value = (w.trials_hours != null ? w.trials_hours : 168);
+  el('win_trials').value = (w.trials_hours != null ? w.trials_hours : 36);
   el('win_funding').value = (w.funding_hours != null ? w.funding_hours : 36);
   el('win_news').value = (w.news_hours != null ? w.news_hours : 36);
   var pbox=el('policy_feeds'); pbox.innerHTML='';
@@ -979,11 +980,15 @@ async function loadPresets(){
     if(!r.ok) throw new Error();
     var presets=await r.json();
     box.replaceChildren();
+    var selected=presets.find(function(preset){
+      return preset.selected ?? (BASE.profile===preset.config.profile);
+    });
     presets.forEach(function(preset){
       var button=document.createElement('button');
       button.type='button';
       button.textContent=preset.label;
-      button.setAttribute('aria-pressed',String(BASE.profile===preset.config.profile));
+      if(preset.personal) button.dataset.personalPreset='true';
+      button.setAttribute('aria-pressed',String(preset===selected));
       button.onclick=function(){
         var current=collect();
         var clearSearch=current.profile!==preset.config.profile&&
@@ -1270,9 +1275,9 @@ function collect(){
     lang:el('otd_lang').value};
   data.windows=Object.assign({},data.windows||{});
   data.windows.daily_paper_hours=parseInt(el('win_daily').value||'36',10);
-  data.windows.manual_paper_hours=parseInt(el('win_manual').value||'240',10);
+  data.windows.manual_paper_hours=parseInt(el('win_manual').value||'36',10);
   data.windows.daily_trials_hours=parseInt(el('win_daily_trials').value||'36',10);
-  data.windows.trials_hours=parseInt(el('win_trials').value||'168',10);
+  data.windows.trials_hours=parseInt(el('win_trials').value||'36',10);
   data.windows.funding_hours=parseInt(el('win_funding').value||'36',10);
   data.windows.news_hours=parseInt(el('win_news').value||'36',10);
   var feedKinds={};
@@ -1333,6 +1338,7 @@ window.ndRefreshSearchSettings=async function(){
   BASE=updated;
   render();
   rememberSavedConfig(collect(),response.headers.get('ETag'));
+  if(CAMPUS) await loadPresets();
   return true;
 };
 

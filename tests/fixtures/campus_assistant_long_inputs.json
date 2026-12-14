@@ -1,0 +1,100 @@
+[
+  {
+    "id": "cardiology-sets",
+    "title": "心衰与心肌病随访",
+    "tool": "check_topic_profile",
+    "prompt": "请生成一份叫「心衰与心肌病随访」的检索配置，供心血管研究小组每天阅读。只启用 PubMed、Europe PMC 和 ClinicalTrials.gov，两个主题合并在同一份配置里。论文检索保留三个编号集合：一号是 heart failure 或 congestive heart failure，二号是 cardiomyopathy 或 dilated cardiomyopathy，三号是标题中的 case report 或 study protocol。主检索式为前两组取并集，再排除第三组。临床试验用自己的主题规则，检索 heart failure 或 cardiomyopathy，不套用论文标题的排除规则。论文定时检索使用三十六小时，手动检索使用七十二小时，临床试验的定时和手动窗口都用三十六小时，其余沿用默认值。不要添加年份范围、作者或期刊限制，不要启用新闻、会议、融资或额外订阅。关键词需要保留中文名称和英文用语，便于我复核。请直接核查，自动纠正语法或字段问题，最后交付一个可导入的 JSON。",
+    "reference": {
+      "profile": "心衰与心肌病随访",
+      "disciplines": [{"name": "心血管研究", "keywords": ["心力衰竭", "心肌病", "heart failure", "cardiomyopathy"]}],
+      "global_keywords": ["心力衰竭", "心肌病", "heart failure", "cardiomyopathy"],
+      "sources": {"pubmed": {"enabled": true}, "europe_pmc": {"enabled": true}, "trials": {"enabled": true}},
+      "journals": [],
+      "policy_feeds": [],
+      "windows": {"manual_paper_hours": 72},
+      "search": {
+        "sets": {
+          "1": "TS=\"heart failure\" OR TS=\"congestive heart failure\"",
+          "2": "TS=cardiomyopathy OR TS=\"dilated cardiomyopathy\"",
+          "3": "TI=\"case report\" OR TI=\"study protocol\""
+        },
+        "query": "(#1 OR #2) AND NOT #3",
+        "rules": {"trial": "TS=\"heart failure\" OR TS=cardiomyopathy"}
+      }
+    },
+    "samples": [
+      {"kind": "paper", "title": "Follow-up of patients with congestive heart failure", "status": "match"},
+      {"kind": "paper", "title": "Imaging in dilated cardiomyopathy", "status": "match"},
+      {"kind": "paper", "title": "A case report of dilated cardiomyopathy", "status": "miss"},
+      {"kind": "paper", "title": "Study protocol for a heart failure registry", "status": "miss"},
+      {"kind": "trial", "title": "Study protocol for a heart failure intervention", "status": "match"}
+    ]
+  },
+  {
+    "id": "authors-journals-revision",
+    "title": "脑机接口作者与期刊追踪",
+    "tool": "check_scholar_profile",
+    "prompt": "为我的实验室生成一份「脑机接口作者与期刊追踪」配置。只检索 PubMed 和 Europe PMC，关注脑机接口、运动想象、上肢康复。我已经确认要追踪的两位测试学者是 Jane Example 和 Morgan Example，这些是验收用的姓名，不用猜研究机构或标识符。作者条件是两人任选其一，但论文同时必须符合主题范围，即作者集合与主题集合取交集。主题只要包含 brain-computer interface 或 motor imagery 之一即可，排除标题含 animal model 的论文。Journal of Neural Engineering 和 IEEE Transactions on Neural Systems and Rehabilitation Engineering 是优先期刊，给它们加「优先关注」标签，其他期刊只要符合条件仍可入选。不要启用单独的期刊订阅，不要补写期刊指标、地址或未提供的身份信息。初稿所有时间窗都用默认三十六小时，不添加年份限制。输出一份可以下载和导入的 JSON，自动核查并修复候选。",
+    "revision_prompt": "请修改刚生成的这一份配置，唯一改动是将手动论文检索窗口从三十六小时扩展到九十六小时，定时检索论文仍然使用三十六小时。我准备临时补查最近四天的新增论文，但平时的日报仍按原设置运行。请保留两位已确认的测试学者，保留作者必须与主题相交的逻辑，也保留脑机接口或运动想象的范围和标题中排除动物模型的条件。期刊优先排序及其自定义标签继续沿用，其他期刊仍可入选，来源仍旧只开 PubMed 和 Europe PMC。别改变论文以外的时间窗，也不要调整订阅、期刊名称、关键词或配置名称。仍然只交付一个通过核查并能下载的 JSON。",
+    "reference": {
+      "profile": "脑机接口作者与期刊追踪",
+      "disciplines": [{"name": "脑机接口康复", "keywords": ["脑机接口", "运动想象", "上肢康复", "brain-computer interface", "motor imagery"]}],
+      "global_keywords": ["脑机接口", "运动想象", "上肢康复", "brain-computer interface", "motor imagery"],
+      "sources": {"pubmed": {"enabled": true}, "europe_pmc": {"enabled": true}},
+      "journals": [
+        {"name": "Journal of Neural Engineering", "tags": ["优先关注"]},
+        {"name": "IEEE Transactions on Neural Systems and Rehabilitation Engineering", "tags": ["优先关注"]}
+      ],
+      "policy_feeds": [],
+      "search": {
+        "authors": ["Jane Example", "Morgan Example"],
+        "author_mode": "intersect",
+        "journal_mode": "prefer",
+        "journals": ["Journal of Neural Engineering", "IEEE Transactions on Neural Systems and Rehabilitation Engineering"],
+        "query": "(TS=\"brain-computer interface\" OR TS=\"motor imagery\") AND NOT TI=\"animal model\""
+      }
+    },
+    "samples": [
+      {"kind": "paper", "title": "Brain-computer interface for upper limb rehabilitation", "authors": ["Jane Example"], "journal": "Journal of Neural Engineering", "status": "match", "preferred": true},
+      {"kind": "paper", "title": "Motor imagery and motor recovery", "authors": ["Morgan Example"], "journal": "Another Journal", "status": "match", "preferred": false},
+      {"kind": "paper", "title": "Motor imagery and motor recovery", "authors": ["Other Author"], "status": "miss"},
+      {"kind": "paper", "title": "Brain-computer interface in an animal model", "authors": ["Jane Example"], "status": "miss"}
+    ]
+  },
+  {
+    "id": "rss-scoped-news",
+    "title": "科研政策与资助动态",
+    "tool": "check_topic_profile",
+    "prompt": "请为科研管理小组生成一份「科研政策与资助动态」配置，只启用政策 RSS 和 Google 中文新闻。政策 RSS 保留两个验收用占位地址 https://example.org/grants.rss 和 https://example.org/policy.rss，地址原样写入订阅列表，两个都分类为政策。政策板块允许 research funding 或 grant application，排除标题中有股票的条目。中文新闻板块用独立检索式，关注「科研资助」或「申报指南」，同样排除标题中有股票的条目。两套规则分开，不要把它们并成一个全局检索式，主检索式留空。来源可以共用科研资助的学科关键词，但政策源和新闻源的筛选条件不能互相覆盖。新闻与政策的窗口设为七十二小时，论文、临床试验、融资和其余来源保留默认窗口。不要访问占位 RSS，也不要添加 PubMed、会议或其他资讯源。请直接完成校验和必要的自动修正，只提供一份可下载 JSON。",
+    "reference": {
+      "profile": "科研政策与资助动态",
+      "disciplines": [{"name": "科研政策", "keywords": ["科研资助", "申报指南", "research funding", "grant application"]}],
+      "global_keywords": ["科研资助", "申报指南", "research funding", "grant application"],
+      "sources": {
+        "policy": {
+          "enabled": true,
+          "feed_kinds": {"https://example.org/grants.rss": "policy", "https://example.org/policy.rss": "policy"}
+        },
+        "google_news_zh": {"enabled": true}
+      },
+      "policy_feeds": ["https://example.org/grants.rss", "https://example.org/policy.rss"],
+      "journals": [],
+      "windows": {"news_hours": 72},
+      "search": {
+        "query": "",
+        "rules": {
+          "policy": "(TS=\"research funding\" OR TS=\"grant application\") AND NOT TI=股票",
+          "news": "(TS=科研资助 OR TS=申报指南) AND NOT TI=股票"
+        }
+      }
+    },
+    "samples": [
+      {"kind": "policy", "title": "Research funding opportunity for university teams", "status": "match"},
+      {"kind": "policy", "title": "Grant application call for early-career researchers", "status": "match"},
+      {"kind": "policy", "title": "股票与 research funding 行情汇总", "status": "miss"},
+      {"kind": "news", "title": "本年度科研资助项目发布", "status": "match"},
+      {"kind": "news", "title": "发布新一批项目申报指南", "status": "match"},
+      {"kind": "news", "title": "股票营销广告提到科研资助", "status": "miss"}
+    ]
+  }
+]

@@ -54,7 +54,7 @@ def router(optimizer: Optimizer | None = None, *, dependency=None):
 
     api = APIRouter(prefix="/api/optimization")
 
-    def response(operation: Callable):
+    def response(operation: Callable, *, headers=None):
         try:
             result = operation()
         except LookupError as exc:
@@ -63,7 +63,7 @@ def router(optimizer: Optimizer | None = None, *, dependency=None):
             raise HTTPException(status_code=409, detail=str(exc)) from None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        return JSONResponse(result, headers={"Cache-Control": "no-store", **(headers or {})})
 
     @api.get("")
     def state(conversation_id: str | None = None, history_run_id: int | None = None, engine: Optimizer = Depends(dependency)):
@@ -122,6 +122,12 @@ def router(optimizer: Optimizer | None = None, *, dependency=None):
                       direction: Literal["added", "lost", "needed"], offset: int = Query(0, ge=0),
                       limit: int = Query(24, ge=1, le=50), engine: Optimizer = Depends(dependency)):
         return response(lambda: engine.trial_records(run_id, draft_id, phase, direction, offset, limit))
+
+    @api.get("/runs/{run_id}/candidates/{candidate_id}/export")
+    def export_candidate(run_id: str, candidate_id: str, engine: Optimizer = Depends(dependency)):
+        return response(lambda: engine.export_candidate(run_id, candidate_id), headers={
+            "Content-Disposition": 'attachment; filename="neurodaily-optimization.config.json"',
+        })
 
     return api
 

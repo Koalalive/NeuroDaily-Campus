@@ -3,36 +3,40 @@
 from .ui_theme import workspace_css
 
 
-def render_agent(*, campus: bool = False) -> str:
+def render_agent(*, campus: bool = False, assistant: bool = False) -> str:
     body = '<body data-campus="true">' if campus else '<body>'
+    workbench = OPTIMIZATION_WORKBENCH
+    if assistant:
+        workbench = workbench.replace("/agent/builder", "/assistant")
     return f"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>NeuroDaily · 检索配置优化工作台</title>
 {workspace_css()}{OPTIMIZATION_HEAD}</head>{body}
 <main class="wrap optimization-page">
-<p><a href="/settings">返回设置</a></p>
-{OPTIMIZATION_WORKBENCH}
+{workbench}
 </main></body></html>"""
 
 
-OPTIMIZATION_HEAD = """<link rel="stylesheet" href="/static/optimization/workbench.css?v=4">
-<script type="module" src="/static/optimization/workbench.js?v=10"></script>"""
+OPTIMIZATION_HEAD = """<link rel="stylesheet" href="/static/optimization/workbench.css?v=7">
+<script type="module" src="/static/optimization/workbench.js?v=14"></script>"""
 
 OPTIMIZATION_WORKBENCH = """
 <div id="optimization-workbench" data-workbench-version="5" data-no-i18n aria-labelledby="optimization-title">
-  <div class="optimization-heading">
+  <header class="optimization-heading">
     <div>
-      <h3 id="optimization-title" data-opt-text="title">检索配置优化工作台</h3>
+      <h1 id="optimization-title" data-opt-text="title">检索配置优化工作台</h1>
       <p class="optimization-muted" id="optimization-profile"></p>
     </div>
-  </div>
+    <a href="/settings">返回设置</a>
+  </header>
   <div class="optimization-columns">
     <div class="optimization-work-column">
       <div class="optimization-chat-column">
         <div class="optimization-actions">
           <select id="optimization-conversations" hidden></select>
           <button id="optimization-new" type="button" data-opt-text="newChat" disabled></button>
+          <a href="/agent/builder">新建配置</a>
         </div>
         <div id="optimization-chat" aria-labelledby="optimization-title"></div>
         <form id="optimization-form">

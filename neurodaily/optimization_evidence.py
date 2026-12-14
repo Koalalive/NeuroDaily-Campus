@@ -407,7 +407,7 @@ def evidence_plan(baseline: Config, *, days: int = 30, max_sources: int = 6,
 
 def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict] = (),
                      max_sources: int = 6, today: date | None = None,
-                     extra_sources: Iterable[str] = (), check_cancel=None) -> dict:
+                     extra_sources: Iterable[str] = (), check_cancel=None, checkpoint=None) -> dict:
     """Gather dated controls and current results once for a versioned trial."""
     plan = evidence_plan(baseline, days=days, max_sources=max_sources, today=today, extra_sources=extra_sources)
     window = plan["evidence_window"]
@@ -416,6 +416,7 @@ def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict
     skipped = plan["uncaptured_sources"]
     plans = _plans(baseline)
     check = check_cancel or (lambda: None)
+    observe = checkpoint or (lambda _key, operation: operation())
     history = tuple(history)
 
     def capture_source(name):
@@ -425,10 +426,12 @@ def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict
         for phase, phase_start, phase_end in (("development", start, window["development_end"]),
                                              ("holdout", window["holdout_start"], end)):
             check()
-            broad, publication = _fetch(baseline, name, phase_start, phase_end, broad=True)
+            broad, publication = observe(f"{name}:{phase}:broad",
+                                         lambda: _fetch(baseline, name, phase_start, phase_end, broad=True))
             check()
             if enabled and name != "conferences":
-                configured, actual = _fetch(baseline, name, phase_start, phase_end)
+                configured, actual = observe(f"{name}:{phase}:configured",
+                                             lambda: _fetch(baseline, name, phase_start, phase_end))
             elif enabled:
                 configured, actual = broad, {**publication, "request_count": 0}
             else:
@@ -455,8 +458,9 @@ def capture_evidence(baseline: Config, *, days: int = 30, history: Iterable[dict
         check()
         ids = _known_ids(history)
         pmids = [identity for identity in ids if identity.startswith("pmid:")]
-        native = pool.submit(copy_context().run, _probe_pubmed_ids, pmids)
-        known = list(_source_jobs(pool, _probe_known_id, (identity for identity in ids if not identity.startswith("pmid:"))))
+        native = pool.submit(copy_context().run, observe, "known:" + ",".join(pmids), lambda: _probe_pubmed_ids(pmids))
+        known = list(_source_jobs(pool, lambda identity: observe(f"known:{identity}", lambda: _probe_known_id(identity)),
+                                  (identity for identity in ids if not identity.startswith("pmid:"))))
         known.extend(native.result())
     check()
     citations = _corroborating_records({name: rows for name, _, rows in groups})
@@ -680,9 +684,10 @@ def reassess_candidate(snapshot: dict, trial: dict, *, labels: Iterable[dict]) -
     unjudged_changes = len(needed)
     reasons = list(dict.fromkeys(reason for reason in trial.get("reasons", []) if reason not in LABEL_REASONS))
     if not any(label["relevant"] for label in judgments):
-        reasons.append("no_positive_relevance_judgment_in_window")
         add_needed(baseline, baseline.keys() - old_votes.keys(), "positive_sample")
         add_needed(candidate, candidate.keys() - new_votes.keys(), "positive_sample")
+        reasons.append("no_positive_relevance_judgment_in_window" if needed or baseline or candidate
+                       else "empty_relevance_sample")
     if unjudged_changes:
         reasons.append("native_trial_changes_need_relevance_judgments")
     details = {**trial.get("details", {}), "unjudged_changes": unjudged_changes,
@@ -760,10 +765,22 @@ def _phase(snapshot: dict, phase: str) -> tuple[str, str]:
     raise ValueError("Unknown optimization evaluation phase")
 
 
-def _trial_sources(snapshot: dict, baseline: Config, candidate: Config, phase: str) -> tuple[set[str], dict, list[str]]:
+def _available_for_trial(windows: dict, enabled: bool) -> bool:
+    return windows.get("configured" if enabled else "publication", {}).get("status") in {"ok", "empty", "catalogue"}
+
+
+def reviewable_sources(evidence: dict) -> list[str]:
+    """Expose source availability without giving the model holdout observations."""
+    return [row["source"] for row in evidence.get("sources", [])
+            if all(_available_for_trial(row.get("windows", {}).get(phase, {}), row.get("enabled", True))
+                   for phase in ("development", "holdout"))]
+
+
+def _trial_sources(snapshot: dict, baseline: Config, candidate: Config, phase: str) -> tuple[set[str], dict, list[str], list[str]]:
     changed_sources = _changed_sources(baseline, candidate)
     summaries = {row["source"]: row["windows"][phase] for row in snapshot["sources"]}
     reasons = []
+    unavailable = []
     if not _sources_authorized(baseline, candidate):
         reasons.append("source_endpoint_not_preapproved")
     if not {journal.name.casefold() for journal in baseline.journals}.issubset(
@@ -771,19 +788,17 @@ def _trial_sources(snapshot: dict, baseline: Config, candidate: Config, phase: s
         reasons.append("subscribed_journal_removed")
     if changed_sources - summaries.keys():
         reasons.append("changed_source_missing_from_frozen_capture")
-    for name in changed_sources & summaries.keys():
+    for name in sorted(changed_sources & summaries.keys()):
         publication = summaries[name]["publication"]
-        configured = summaries[name]["configured"]
-        unusable = _FAILED | {"unavailable", "not_queried"}
-        if (publication["status"] in unusable if not _enabled(baseline, name)
-                else configured["status"] in unusable):
+        if not _available_for_trial(summaries[name], _enabled(baseline, name)):
             reasons.append("changed_source_unavailable")
+            unavailable.append(name)
         limits_differ = candidate.source_opts(name).get("max_results") != baseline.source_opts(name).get("max_results")
         if (_enabled(candidate, name) and limits_differ
                 and int(candidate.source_opts(name).get("max_results") or 0) > _MAX_SOURCE_SAMPLES
                 and (publication.get("truncated") or publication.get("coverage") != "full")):
             reasons.append("requested_source_limit_exceeds_capture")
-    return changed_sources, summaries, list(dict.fromkeys(reasons))
+    return changed_sources, summaries, list(dict.fromkeys(reasons)), unavailable
 
 
 def _source_comparisons(snapshot, baseline, candidate, before, after, diagnostics, probes, changed, start, end, identities):
@@ -810,7 +825,7 @@ def _source_comparisons(snapshot, baseline, candidate, before, after, diagnostic
 
 
 def evaluate_candidate(snapshot: dict, baseline: Config, candidate: Config, *, labels: Iterable[dict] = (),
-                       phase: str = "development", check_cancel=None) -> dict:
+                       phase: str = "development", check_cancel=None, checkpoint=None) -> dict:
     """Score a bounded native trial against the frozen baseline for the same window."""
     if (snapshot.get("version") != CAPTURE_VERSION or snapshot.get("profile") != baseline.profile
             or candidate.profile != baseline.profile):
@@ -818,18 +833,19 @@ def evaluate_candidate(snapshot: dict, baseline: Config, candidate: Config, *, l
     start, end = _phase(snapshot, phase)
     baseline_rows = snapshot["captures"]
     candidate_rows = dict(baseline_rows)
-    sources, diagnostics, reasons = _trial_sources(snapshot, baseline, candidate, phase)
+    sources, diagnostics, reasons, unavailable = _trial_sources(snapshot, baseline, candidate, phase)
     baseline_cost = {name: windows["configured"].get("request_count", 0) for name, windows in diagnostics.items()}
     candidate_cost = baseline_cost.copy()
     probes = []
     vocabulary_checks = []
     check = check_cancel or (lambda: None)
+    observe = checkpoint or (lambda _key, operation: operation())
 
     def sample(name):
         check()
         if not _enabled(candidate, name):
             return name, [], {"status": "disabled", "request_count": 0}
-        rows, diagnostic = _fetch(candidate, name, start, end)
+        rows, diagnostic = observe(f"source:{name}", lambda: _fetch(candidate, name, start, end))
         check()
         return name, rows, diagnostic
 
@@ -838,6 +854,7 @@ def evaluate_candidate(snapshot: dict, baseline: Config, candidate: Config, *, l
             for name, rows, diagnostic in _source_jobs(pool, sample, sorted(sources)):
                 if diagnostic["status"] in _FAILED | {"not_queried", "unavailable"}:
                     reasons.append("native_trial_incomplete")
+                    unavailable.append(name)
                 else:
                     candidate_rows[name] = {"configured": rows}
                 candidate_cost[name] = diagnostic.get("request_count", 0)
@@ -845,7 +862,8 @@ def evaluate_candidate(snapshot: dict, baseline: Config, candidate: Config, *, l
             new_mesh = sorted(set(candidate.all_mesh_terms()) - set(baseline.all_mesh_terms()), key=str.casefold)
             if phase == "holdout" and new_mesh:
                 check()
-                vocabulary_checks = list(_source_jobs(pool, _probe_mesh, new_mesh[:4]))
+                vocabulary_checks = list(_source_jobs(pool, lambda term: observe(f"mesh:{term}", lambda: _probe_mesh(term)),
+                                                      new_mesh[:4]))
 
     combined = {**baseline_rows, **{f"trial:{name}": candidate_rows[name] for name in sources
                                     if name in candidate_rows and candidate_rows[name] is not baseline_rows[name]}}
@@ -868,28 +886,29 @@ def evaluate_candidate(snapshot: dict, baseline: Config, candidate: Config, *, l
                       "novel": _new_information(item, history_ids, start, end), "example": _example(item)}
                 for key, item in items.items()}
 
-    result = reassess_candidate(snapshot, {
+    result = {
         "phase": phase, "snapshot_id": snapshot["snapshot_id"], "window": {"start": start, "end": end},
-        "reasons": reasons,
-        "_observation": {"baseline": observations(before), "candidate": observations(after),
-                         "costs": [sum(baseline_cost.values()), sum(candidate_cost.values())]},
+        "reasons": list(dict.fromkeys(reasons)),
         "added": [_example(after[key]) for key in new], "lost": [_example(before[key]) for key in lost],
         "attribution": _attribution(list(after.values())),
         "details": {"baseline": before_counts, "candidate": after_counts, "added_count": len(new),
                     "lost_count": len(lost), "uncaptured_changed_sources": sorted(sources - diagnostics.keys()),
+                    "unavailable_changed_sources": unavailable,
                     "native_probes": probes, "vocabulary_probes": vocabulary_checks,
                     "sources": _source_comparisons(snapshot, baseline, candidate, baseline_rows, candidate_rows,
                                                    diagnostics, probes, sources, start, end, identities),
                     "cost_basis": "native request counts against the frozen baseline"},
-    }, labels=labels)
-    if reasons:
-        result.pop("_observation")
-        result["needed"] = []
+    }
     check()
-    return result
+    if reasons:
+        return {**result, "eligible": False, "metrics": {}, "baseline_metrics": {}, "needed": []}
+    result["_observation"] = {"baseline": observations(before), "candidate": observations(after),
+                              "costs": [sum(baseline_cost.values()), sum(candidate_cost.values())]}
+    return reassess_candidate(snapshot, result, labels=labels)
 
 
 def verify_candidate(snapshot: dict, baseline: Config, candidate: Config, *, labels: Iterable[dict] = (),
-                     check_cancel=None) -> dict:
+                     check_cancel=None, checkpoint=None) -> dict:
     """Verify native performance against the independently captured holdout window."""
-    return evaluate_candidate(snapshot, baseline, candidate, labels=labels, phase="holdout", check_cancel=check_cancel)
+    return evaluate_candidate(snapshot, baseline, candidate, labels=labels, phase="holdout",
+                              check_cancel=check_cancel, checkpoint=checkpoint)

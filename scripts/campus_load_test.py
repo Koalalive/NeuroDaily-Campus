@@ -7,6 +7,7 @@ import argparse
 import asyncio
 from collections import Counter
 from contextlib import closing
+import hashlib
 import json
 import math
 import os
@@ -61,9 +62,9 @@ def launch_fixture(root: Path, listener: socket.socket, users: int, report_mib: 
 
     password = secrets.token_urlsafe(24)
     salt = secrets.token_bytes(16)
-    account_file = Accounts(data).path
+    identities = Accounts(data)
     digest = _password_hash(password, salt)
-    with closing(sqlite3.connect(account_file)) as db, db:
+    with closing(sqlite3.connect(identities.path)) as db, db:
         db.executemany("INSERT INTO accounts VALUES (?,?,?,?)",
                        [(f"load-{i:05}", value, salt, digest) for i, value in enumerate(workspaces[:100])])
 
@@ -80,10 +81,11 @@ def launch_fixture(root: Path, listener: socket.socket, users: int, report_mib: 
     campus._ExpiringTokens = capture_store
     app = campus.create_campus_app(data, origin, local_auth=True, sandbox=False)
     campus._ExpiringTokens = token_store
-    owners, readers = stores
-    code = ReportInvites(data).rotate(workspaces[0])
+    readers, = stores
+    scope = hashlib.sha256(json.dumps([origin, True, "", None]).encode()).hexdigest()
+    code = ReportInvites(data).rotate(workspaces[0], "neuroscience")
     (root / "fixture.json").write_text(json.dumps({
-        "owner_tokens": [owners.issue(workspace) for workspace in workspaces],
+        "owner_tokens": [identities.issue_session(scope, workspace, "") for workspace in workspaces],
         "viewer_tokens": [readers.issue(invite_digest(code)) for _ in range(150)],
         "code": code, "password": password, "report_bytes": sample.stat().st_size,
         "owner_cookie": campus.TUNNEL_SESSION_COOKIE, "viewer_cookie": campus.TUNNEL_SHARE_COOKIE,

@@ -5,7 +5,7 @@ import re
 from copy import deepcopy
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .config import Config, DEFAULT_CONFIG, RESEARCH_FIELDS
+from .config import Config, DEFAULT_CONFIG, RESEARCH_FIELDS, WINDOW_HOUR_FIELDS
 from .schema import validate
 
 FORMAT = "neurodaily.profile"
@@ -16,7 +16,7 @@ _SOURCE_FIELDS = {"enabled", "max_results", "lookback_days", "type", "url", "kin
                   "items_path", "map", "filter_keywords", "query", "feed_kinds"}
 _SECRET_QUERY_NAMES = {"key", "apikey", "accesstoken", "authtoken", "token", "auth",
                        "secret", "signature", "sig", "password", "credential", "jwt"}
-_PORTABLE_WINDOWS = set(DEFAULT_CONFIG().windows)
+_PORTABLE_WINDOWS = {*WINDOW_HOUR_FIELDS, "other_lookback_days", "other_lookback_hours"}
 
 
 def _url(value):
