@@ -1,10 +1,16 @@
 """Run-now page with an editorial live progress view."""
 
+import json
+
+from .campus_run_view import SUMMARY_FAILURE_LABELS
+
+
 def render_run_page(*, campus: bool = False) -> str:
     if campus:
-        return (RUN_HTML.replace('<body>', '<body data-campus="true">', 1)
+        return (RUN_HTML.replace('__SUMMARY_FAILURES__', json.dumps(SUMMARY_FAILURE_LABELS, ensure_ascii=False))
+                .replace('<body>', '<body data-campus="true">', 1)
                 .replace('</head>', '<script src="/campus-assets/task-status.js?v=2"></script></head>', 1))
-    return RUN_HTML
+    return RUN_HTML.replace('__SUMMARY_FAILURES__', '{}')
 
 
 RUN_HTML = r"""<!DOCTYPE html>
@@ -97,6 +103,7 @@ button:hover{border-color:var(--accent);color:var(--accent)}
   var msg=document.getElementById('msg'),go=document.getElementById('go'),task=document.getElementById('task'),openReport=document.getElementById('open-report'),cancelRun=document.getElementById('cancel-run');
   var t=window.ndT||function(message,values){return message.replace(/\{(\w+)\}/g,function(match,key){return values&&key in values?values[key]:match;});};
   var campus=document.body.dataset.campus==='true';
+  var summaryFailures=__SUMMARY_FAILURES__;
   var configured=!campus;
   var submitting=false,sharedBusy=false,checking=false,runId=null,elapsedTimer=null,reportOpened=false;
   var order=campus?['search','first_report','ai','geolocation','topics','report','index']:['search','metrics','ai','geolocation','topics','report','index','delivery'];
@@ -173,7 +180,8 @@ button:hover{border-color:var(--accent);color:var(--accent)}
     }else if(run.status==='failed'||run.status==='partial'){
       var failure=({timeout:'超过运行时限',worker_error:'检索进程失败',expired:'超出补跑时限',schedule_disabled:'排程已关闭或暂停',
         evidence_missing:'日报可读，历史证据待恢复。',no_discovery_source:'请至少启用一个检索来源。'})[run.reason];
-      set(failure||run.error||(run.status==='partial'?'日报可读，部分增强结果未生成。':'检索失败'),false);
+      var summaryIssue=summaryFailures[run.stages?.ai?.reason];
+      set(failure||(summaryIssue&&t(summaryIssue))||run.error||(run.status==='partial'?'日报可读，部分增强结果未生成。':'检索失败'),false);
     }else if(run.report_ready) set('日报已生成，可先查看已检索条目。',true);
     else set(label);
     if(elapsedTimer) clearInterval(elapsedTimer);

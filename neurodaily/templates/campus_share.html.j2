@@ -26,7 +26,9 @@
       {% if reports is not none %}
         <h1 id="share-title">共享日报</h1>
         {% if reports %}
-          <a class="button" href="/share/reports/{{ reports[0].filename }}">阅读最新日报</a>
+          {% if page == 1 %}
+            <a class="button" href="/share/reports/{{ reports[0].filename }}">阅读最新日报</a>
+          {% endif %}
           <ul class="shared-reports">
             {% for report in reports %}
               <li><a href="/share/reports/{{ report.filename }}">{{ report.time }}</a></li>
@@ -35,6 +37,12 @@
           <p>北京时间</p>
         {% else %}
           <p>暂时没有可阅读的日报。</p>
+        {% endif %}
+        {% if page > 1 or more %}
+          <nav aria-label="共享日报翻页">
+            {% if page > 1 %}<a rel="prev" href="/share/reports?page={{ page - 1 }}">上一页</a>{% endif %}
+            {% if more %}<a rel="next" href="/share/reports?page={{ page + 1 }}">下一页</a>{% endif %}
+          </nav>
         {% endif %}
         <form method="post" action="/share/close">
           <button type="submit">退出共享阅读</button>

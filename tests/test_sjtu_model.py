@@ -193,6 +193,51 @@ print(admitted)
                 sleep.assert_called_once_with(43)
                 self.assertEqual(request.call_count, 2)
 
+    def test_broker_retries_model_queue_timeout_within_report_deadline(self):
+        endpoint = sjtu_model.BASE_URL + "/chat/completions"
+        request = httpx.Request("POST", endpoint)
+        busy = httpx.Response(503, headers={"Retry-After": "3"}, request=request,
+                              json={"error": {"code": "model_queue_timeout"}})
+        ready = httpx.Response(200, request=request, json={"choices": [{"message": {"content": "OK"}}]})
+        for remaining, should_retry in ((400, True), (2, False)):
+            with (
+                self.subTest(remaining=remaining),
+                patch.dict(os.environ, {"NEURODAILY_CAMPUS_REPORT_DEADLINE": str(100 + remaining)}),
+                patch.object(ai_summary.time, "monotonic", return_value=100),
+                patch.object(sjtu_model, "broker_path", return_value="/tmp/fixture.sock"),
+                patch.object(sjtu_model, "broker_request", side_effect=[busy, ready]) as broker,
+                patch.object(ai_summary.api_billing, "price_for", return_value=None),
+                patch.object(ai_summary.api_billing, "record_call"),
+                patch.object(ai_summary.time, "sleep") as sleep,
+            ):
+                if should_retry:
+                    self.assertEqual(ai_summary._chat_request(endpoint, sjtu_model.MODEL, "", [], 32, 10)["content"], "OK")
+                    sleep.assert_called_once_with(3)
+                else:
+                    with self.assertRaises(httpx.HTTPStatusError):
+                        ai_summary._chat_request(endpoint, sjtu_model.MODEL, "", [], 32, 10)
+                    sleep.assert_not_called()
+                self.assertEqual(broker.call_count, 2 if should_retry else 1)
+
+    def test_report_progress_records_a_normalized_summary_failure(self):
+        from types import SimpleNamespace
+        from neurodaily.cli import _enrich_report
+        from neurodaily.campus_run_view import RunProgress, read_progress
+
+        report = self.directory / "fixture.html"
+        result = SimpleNamespace(config=SimpleNamespace(output={}), items=[object()], report_locale="zh", topic_status="completed")
+        request = httpx.Request("POST", sjtu_model.BASE_URL + "/chat/completions")
+        response = httpx.Response(503, request=request, text="provider-only diagnostic")
+        error = httpx.HTTPStatusError("Fixture busy", request=request, response=response)
+        with (patch.object(sjtu_model, "configured", return_value=True),
+              patch.object(ai_summary, "load_cfg", return_value={"model": sjtu_model.MODEL}),
+              patch.object(ai_summary, "generate", side_effect=error),
+              patch("neurodaily.research_activity.enrich_geography", return_value=True),
+              patch("neurodaily.topic_map.enrich_topics", return_value=True)):
+            self.assertTrue(_enrich_report(result, {}, RunProgress(str(report))))
+        stage = read_progress(report)["stages"]["ai"]
+        self.assertEqual((stage["status"], stage["reason"]), ("partial", "model_busy"))
+
     @unittest.skipUnless(os.name == "posix", "Unix model broker requires a Unix socket")
     def test_broker_keeps_the_server_key_out_of_the_worker_payload(self):
         key = self.directory / "model.key"

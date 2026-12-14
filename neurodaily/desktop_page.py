@@ -146,7 +146,7 @@ __TAB_BAR__<main id="panes"></main>
   }
 
   function refresh(tab) {
-    const url = localUrl(tab.path);
+    const url = localUrl(tab.historyPage || tab.path);
     for (const [key, value] of Object.entries(tab.agentContext || {})) url.searchParams.set(key, value);
     url.searchParams.set('ui', '1');
     tab.iframe.src = url.href;
@@ -215,7 +215,7 @@ __TAB_BAR__<main id="panes"></main>
       else openTab('/settings');
     });
     iframe.addEventListener('load', () => {
-      connect(iframe);
+      connect(tab);
       notifyAgent(tab);
       const date = iframe.contentDocument?.querySelector('meta[name="nd-report-date"]')?.content;
       if (/^\d{4}-\d{2}-\d{2}$/.test(date || '')) tab.date = date;
@@ -236,8 +236,8 @@ __TAB_BAR__<main id="panes"></main>
     return tab;
   }
 
-  function connect(iframe) {
-    const doc = iframe.contentDocument;
+  function connect(tab) {
+    const doc = tab.iframe.contentDocument;
     if (!doc) return;
     doc.defaultView.addEventListener('click', event => {
       if (event.defaultPrevented || event.button !== 0) return;
@@ -272,7 +272,10 @@ __TAB_BAR__<main id="panes"></main>
         if (route(target)) {
           target.searchParams.delete('ui');
           if (campus && target.pathname === '/') target.pathname = latestPath;
-          openTab(`${target.pathname}${target.search}${target.hash}`);
+          if (campus && tab.path === '/history' && target.pathname === '/history') {
+            tab.historyPage = target.pathname + target.search;
+            refresh(tab);
+          } else openTab(`${target.pathname}${target.search}${target.hash}`);
         } else if (window.__TAURI_INTERNALS__ || window.__TAURI__) {
           window.location.assign(target.href);
         } else {

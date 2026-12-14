@@ -17,6 +17,12 @@ EVIDENCE_LIMIT = 24 * 1024 * 1024
 _SOURCE_STATES = {"pending", "running", "ok", "empty", "partial", "failed", "timeout", "limited"}
 _REPORT_STATE = re.compile(rb'(<html\b[^>]*\bdata-campus-state=")(base|final|partial|ended)(")', re.I)
 _STAGES = {"search", "first_report", "ai", "geolocation", "topics", "report", "index"}
+SUMMARY_FAILURE_LABELS = {
+    "model_rate_limited": "AI 摘要达到模型账号限额",
+    "model_busy": "AI 摘要模型队列繁忙",
+    "model_timeout": "AI 摘要模型响应超时",
+    "model_error": "AI 摘要模型请求失败",
+}
 _PROFILE = re.compile(r'<meta name="nd-report-profile" content="([^"]{1,300})">')
 _ACTIVITY = re.compile(r'<script type="application/json" id="nd-research-data">(.*?)</script>', re.S)
 _TITLE = re.compile(r"<h3\b[^>]*>(.*?)</h3>", re.S)
@@ -173,7 +179,9 @@ def read_progress(report: Path) -> dict:
         if isinstance(stages, dict):
             cleaned["stages"] = {
                 name: {**{"status": row["status"]},
-                       **({"seconds": row["seconds"]} if type(row.get("seconds")) in (float, int) else {})}
+                       **({"seconds": row["seconds"]} if type(row.get("seconds")) in (float, int) else {}),
+                       **({"reason": row["reason"]} if name == "ai" and isinstance(row.get("reason"), str)
+                          and row["reason"] in SUMMARY_FAILURE_LABELS else {})}
                 for name, row in stages.items() if name in _STAGES and isinstance(row, dict)
                 and row.get("status") in ("running", "completed", "failed", "partial", "skipped")
             }
@@ -211,6 +219,8 @@ class RunProgress:
         self.data["sources"].update(rows)
         self.update()
 
-    def stage(self, name, status, seconds=None):
-        self.data["stages"][name] = {"status": status, "seconds": seconds}
+    def stage(self, name, status, seconds=None, *, reason=None):
+        row = self.data["stages"][name] = {"status": status, "seconds": seconds}
+        if reason:
+            row["reason"] = reason
         self.update()

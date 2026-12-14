@@ -2,8 +2,8 @@
 
 import asyncio
 from collections import OrderedDict, deque
-from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import dataclass, field
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from dataclasses import asdict, dataclass, field
 import fcntl
 from functools import lru_cache
 import hashlib
@@ -13,9 +13,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import stat
 import subprocess
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import quote
 
 import httpx
@@ -38,6 +39,7 @@ SKILLS_ROOT = Path(os.environ.get("NDA_SKILLS_ROOT", "/opt/neurodaily-assistant/
 DRAFT_ROOT = Path(os.environ.get("NDA_DRAFT_ROOT", "/var/lib/neurodaily-assistant/drafts"))
 WORKSPACE = re.compile(r"(?:local-[0-9a-f]{32}|[0-9a-f]{64})")
 DRAFT = "draft.json"
+SESSION_DATABASE = "assistant-sessions.sqlite3"
 DIR_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
 SESSION_IDLE = 4 * 3600
 MAX_SESSIONS = 512
@@ -507,15 +509,93 @@ _sessions = OrderedDict()
 _active = set()
 
 
+@contextmanager
+def _session_database():
+    DRAFT_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing_fd(os.open(DRAFT_ROOT, DIR_FLAGS)) as directory:
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        with closing_fd(os.open(SESSION_DATABASE, flags, 0o600, dir_fd=directory)) as fd:
+            mode = os.fstat(fd)
+            if not stat.S_ISREG(mode.st_mode) or mode.st_nlink != 1 or mode.st_mode & 0o077:
+                raise ValueError("Invalid assistant session storage")
+    with closing(sqlite3.connect(DRAFT_ROOT / SESSION_DATABASE, timeout=1)) as db, db:
+        db.execute("PRAGMA secure_delete=ON")
+        db.execute("CREATE TABLE IF NOT EXISTS sessions (owner TEXT PRIMARY KEY, expires REAL, payload BLOB)")
+        yield db
+
+
+@contextmanager
+def closing_fd(descriptor):
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _save_session(owner, session):
+    try:
+        with _session_database() as db:
+            now = time()
+            db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
+            if session is None:
+                db.execute("DELETE FROM sessions WHERE owner = ?", (owner,))
+                return
+            generation = session.generation
+            payload = {"id": session.id, "messages": list(session.messages),
+                       "proposal": asdict(session.proposal) if session.proposal else None,
+                       "generation": {"id": generation.id, "text": generation.text, "result": generation.result}
+                       if generation else None}
+            db.execute("INSERT OR REPLACE INTO sessions VALUES (?, ?, ?)",
+                       (owner, now + SESSION_IDLE, _encode(payload)))
+    except (OSError, sqlite3.Error, ValueError):
+        LOG.warning("Could not save assistant conversation state")
+        raise HTTPException(503, "检索配置助手暂时无法保存当前会话，请稍后重试") from None
+
+
+def _load_session(owner):
+    if not (DRAFT_ROOT / SESSION_DATABASE).exists():
+        return None
+    try:
+        with _session_database() as db:
+            row = db.execute("SELECT payload FROM sessions WHERE owner = ? AND expires > ?", (owner, time())).fetchone()
+        if row is None:
+            return None
+        state = json.loads(row[0])
+        session = Session(id=state["id"])
+        session.remember(*state["messages"])
+        if proposal := state.get("proposal"):
+            candidate = Proposal(**proposal)
+            if candidate.expires > time() and read_draft(owner)[1] == candidate.revision:
+                session.proposal = candidate
+        if generation := state.get("generation"):
+            session.generation = Generation(**generation)
+        return session
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+        LOG.warning("Could not read assistant conversation state")
+        raise HTTPException(503, "检索配置助手暂时无法恢复当前会话，请稍后重试") from None
+
+
+def _cache_session(owner, session):
+    if len(_sessions) >= MAX_SESSIONS:
+        idle = next((key for key, existing in _sessions.items() if not existing.busy), None)
+        if idle is None:
+            raise HTTPException(429, "助手正在处理请求，请稍后再试", headers={"Retry-After": "3"})
+        _sessions.pop(idle)
+    _sessions[owner] = session
+    return session
+
+
 def _session(owner):
     current = monotonic()
     for key, session in tuple(_sessions.items()):
         if not session.busy and current - session.touched > SESSION_IDLE:
             del _sessions[key]
     session = _sessions.get(owner)
+    if session is None and (restored := _load_session(owner)) is not None:
+        session = _cache_session(owner, restored)
     if session:
         session.touched = current
-        if session.proposal and session.proposal.expires <= current:
+        if session.proposal and session.proposal.expires <= time():
             session.proposal = None
         _sessions.move_to_end(owner)
     return session
@@ -740,9 +820,11 @@ async def _reply(owner, session, text, *, generate=False):
     if update is not None:
         session.proposal = Proposal(secrets.token_urlsafe(24), revision, update,
                                     review_changes(document or {}, update),
-                                    monotonic() + (SESSION_IDLE if generate else PROPOSAL_TTL))
+                                    time() + (SESSION_IDLE if generate else PROPOSAL_TTL))
     session.remember(user, {"role": "assistant", "content": text})
     session.touched = monotonic()
+    if not generate:
+        _save_session(owner, session)
     return {"reply": text, "sid": session.id, "proposal_pending": update is not None}
 
 
@@ -807,11 +889,7 @@ def assistant_appjs():
 
 def _open_session(owner):
     session = _session(owner)
-    if session is None:
-        if len(_sessions) >= MAX_SESSIONS:
-            _sessions.pop(next(key for key, existing in _sessions.items() if not existing.busy))
-        session = _sessions[owner] = Session()
-    return session
+    return session if session is not None else _cache_session(owner, Session())
 
 
 @app.post("/assistant/api/session")
@@ -823,7 +901,10 @@ async def new_session(request: Request):
 @app.get("/assistant/api/session/current")
 async def current_session(request: Request, response: Response):
     response.headers["Cache-Control"] = "private, no-store"
-    session = _session(_owner(request))
+    owner = _owner(request)
+    session = _session(owner)
+    if session:
+        _resume_generation(owner, session)
     data = {"session": {"id": session.id} if session else None,
             "messages": [{"role": row["role"], "text": row["content"]} for row in session.messages] if session else []}
     if session and session.generation and session.generation.result is None:
@@ -849,6 +930,36 @@ async def _run_generation(owner, session, generation):
     except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         LOG.warning("Could not complete configuration generation")
         generation.result = {"state": "failed", "error": "当前无法继续生成配置"}
+    try:
+        _save_session(owner, session)
+    except HTTPException as exc:
+        generation.result = {"state": "failed", "error": exc.detail}
+
+
+def _resume_generation(owner, session):
+    generation = session.generation
+    if generation is None or generation.result is not None or generation.task is not None:
+        return
+    if owner in _active or len(_active) >= MAX_TURNS:
+        return
+    session.busy = True
+    _active.add(owner)
+
+    def finish(task):
+        if task.cancelled():
+            generation.task = None
+        elif task.exception() is not None:
+            LOG.warning("Unexpected configuration generation failure (%s)", type(task.exception()).__name__)
+            generation.result = {"state": "failed", "error": "当前无法继续生成配置"}
+            with suppress(HTTPException):
+                _save_session(owner, session)
+        session.repair_round = 0
+        session.retry_at = 0
+        session.busy = False
+        _active.discard(owner)
+
+    generation.task = asyncio.create_task(_run_generation(owner, session, generation))
+    generation.task.add_done_callback(finish)
 
 
 @app.post("/assistant/api/generation", status_code=202)
@@ -862,43 +973,48 @@ async def generate_configuration(draft: GenerationRequest, request: Request):
     if previous and previous.id == draft.id:
         if previous.text != text:
             raise HTTPException(409, "配置生成任务已存在")
+        _resume_generation(owner, session)
         return _generation_status(session)
+    _resume_generation(owner, session)
     if owner in _active or len(_active) >= MAX_TURNS:
         raise HTTPException(429, "助手正在处理请求，请稍后再试", headers={"Retry-After": "3"})
-    generation = session.generation = Generation(draft.id, text)
-    session.busy = True
-    _active.add(owner)
-
-    def finish(task):
-        if generation.result is None:
-            generation.result = ({"state": "cancelled"} if task.cancelled() else
-                                 {"state": "failed", "error": "当前无法继续生成配置"})
-        if not task.cancelled() and task.exception() is not None:
-            LOG.warning("Unexpected configuration generation failure (%s)", type(task.exception()).__name__)
-        session.repair_round = 0
-        session.retry_at = 0
-        session.busy = False
-        _active.discard(owner)
-
-    generation.task = asyncio.create_task(_run_generation(owner, session, generation))
-    generation.task.add_done_callback(finish)
+    session.generation = Generation(draft.id, text)
+    try:
+        _save_session(owner, session)
+    except HTTPException:
+        session.generation = previous
+        raise
+    _resume_generation(owner, session)
     return _generation_status(session)
 
 
 @app.get("/assistant/api/generation")
 async def generation_status(request: Request):
-    session = _session(_owner(request))
-    return _generation_status(session) if session else None
+    owner = _owner(request)
+    session = _session(owner)
+    if session is None:
+        return None
+    _resume_generation(owner, session)
+    return _generation_status(session)
 
 
 @app.post("/assistant/api/generation/cancel")
 async def cancel_generation(request: Request):
-    session = _session(_owner(request))
+    owner = _owner(request)
+    session = _session(owner)
     generation = session.generation if session else None
     if generation is None or request.headers.get("If-Match") != f'"{generation.id}"':
         raise HTTPException(404, "配置生成任务已变化")
-    generation.task.cancel()
-    await asyncio.gather(generation.task, return_exceptions=True)
+    if generation.result is None:
+        generation.result = {"state": "cancelled"}
+        try:
+            _save_session(owner, session)
+        except HTTPException:
+            generation.result = None
+            raise
+        if generation.task:
+            generation.task.cancel()
+            await asyncio.gather(generation.task, return_exceptions=True)
     return _generation_status(session)
 
 
@@ -909,6 +1025,7 @@ async def stream_message(sid: str, request: Request):
     session = _session(owner)
     if not session or not secrets.compare_digest(sid, session.id):
         raise HTTPException(404, "会话已结束，请刷新页面后重试")
+    _resume_generation(owner, session)
     if owner in _active or len(_active) >= MAX_TURNS:
         raise HTTPException(429, "助手正在处理请求，请稍后再试", headers={"Retry-After": "3"})
 
@@ -956,6 +1073,7 @@ async def end_session(request: Request):
         raise HTTPException(403, "请在助手页面结束会话")
     if owner in _active:
         raise HTTPException(409, "请等待本轮会话结束")
+    _save_session(owner, None)
     _sessions.pop(owner, None)
     return {"ended": True}
 
@@ -989,13 +1107,22 @@ async def approve_proposal(decision: ProposalApproval, request: Request):
         raise HTTPException(422, "请逐项确认需要复核的改动")
     write_draft(owner, candidate.revision, candidate.document)
     session.proposal = None
+    # The saved draft revision takes precedence if the session checkpoint is unavailable.
+    with suppress(HTTPException):
+        _save_session(owner, session)
     return {"saved": True}
 
 
 @app.post("/assistant/api/draft/proposal/discard")
 async def discard_proposal(decision: ProposalApproval, request: Request):
-    session, _ = _pending(_owner(request), decision)
+    owner = _owner(request)
+    session, previous = _pending(owner, decision)
     session.proposal = None
+    try:
+        _save_session(owner, session)
+    except HTTPException:
+        session.proposal = previous
+        raise
     return {"discarded": True}
 
 

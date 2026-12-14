@@ -515,7 +515,10 @@ def render_history_page(limit: int = 200, *, runs: list[dict] | None = None, rep
 </style></head><body>{body}</body></html>"""
 
 
-def render_workspace_history(runs, *, campus: bool = False) -> str:
+def render_workspace_history(runs, *, campus: bool = False, page: int = 1,
+                             include_demo: bool = False, more: bool = False) -> str:
+    from .campus_run_view import SUMMARY_FAILURE_LABELS
+
     rows = []
     for r in runs:
         status_cls = "ok" if r["status"] == "completed" else ("bad" if r["status"] == "failed" else "warn")
@@ -534,7 +537,8 @@ def render_workspace_history(runs, *, campus: bool = False) -> str:
             attempt = f'第 {r["attempt"]} 次' if r.get("automatic") and r.get("attempt") else ""
             duration = r.get("duration_seconds")
             elapsed = f"{duration:.1f} s" if duration is not None else ""
-            status = " · ".join(filter(None, (status, mode, attempt, elapsed, reason)))
+            summary_issue = SUMMARY_FAILURE_LABELS.get(r.get("summary_issue"))
+            status = " · ".join(filter(None, (status, mode, attempt, elapsed, reason, summary_issue)))
         if not campus:
             actions += f" · <a href='#' class='del' data-id='{r['id']}'>delete</a>"
         rows.append(
@@ -567,6 +571,16 @@ def render_workspace_history(runs, *, campus: bool = False) -> str:
                  + "".join(rows) + "</tbody></table>")
     else:
         body += "<div class='empty'>No searches recorded yet. Run one first.</div>"
+    if campus:
+        filter_text = "仅显示正式检索" if include_demo else "同时查看演示"
+        query = "&amp;include_demo=true" if include_demo else ""
+        filter_url = "/history" if include_demo else "/history?include_demo=true"
+        links = [f"<a href='{filter_url}'>{filter_text}</a>"]
+        if page > 1:
+            links.append(f"<a rel='prev' href='/history?page={page - 1}{query}'>上一页</a>")
+        if more:
+            links.append(f"<a rel='next' href='/history?page={page + 1}{query}'>下一页</a>")
+        body += "<nav aria-label='运行历史翻页'>" + " · ".join(links) + "</nav>"
     body += "<p><a href='/'>← back to dashboard</a></p></div>"
     if not campus:
         body += """<script>

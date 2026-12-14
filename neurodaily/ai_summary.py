@@ -524,12 +524,18 @@ def _chat_request(base_url: str, model: str, key: str, messages: list[dict],
         try:
             return send_broker()
         except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 429:
+            if exc.response.status_code not in {429, 503}:
                 raise
             delay = sjtu_model.retry_after_seconds(exc.response.headers.get("Retry-After"), time.time())
-            if delay is None or delay > sjtu_model.WINDOW_SECONDS:
+            if delay is None:
                 raise
-            time.sleep(max(1, delay))
+            delay = max(1, delay)
+            if deadline := os.environ.get(sjtu_model.REPORT_DEADLINE_ENV):
+                if time.monotonic() + delay + sjtu_model.proxy_timeout(timeout) > float(deadline):
+                    raise
+            elif delay > sjtu_model.WINDOW_SECONDS:
+                raise
+            time.sleep(delay)
         return send_broker()
 
     path = sjtu_model.key_path()
@@ -702,8 +708,18 @@ def generate(result, cfg: dict | None = None, force: bool = False,
     return out
 
 
+def _summary_failure(error: Exception) -> str:
+    if isinstance(error, httpx.HTTPStatusError):
+        return {429: "model_rate_limited", 503: "model_busy", 504: "model_timeout"}.get(
+            error.response.status_code, "model_error",
+        )
+    if isinstance(error, httpx.TimeoutException):
+        return "model_timeout"
+    return "model_error"
+
+
 def generate_all(result, cfg: dict | None = None, *, force: bool = False,
-                 languages: tuple[str, ...] = ("zh",)) -> dict[str, str]:
+                 languages: tuple[str, ...] = ("zh",), failures: dict[str, str] | None = None) -> dict[str, str]:
     """Generate and cache the daily summary in the requested languages."""
     cfg = cfg or load_cfg()
     summaries: dict[str, str] = {}
@@ -712,8 +728,11 @@ def generate_all(result, cfg: dict | None = None, *, force: bool = False,
             text = generate(result, cfg, force=force, language=language)
             if text:
                 summaries[language] = text
-        except Exception:
-            logging.getLogger(__name__).exception("AI summary failed for %s", language)
+        except Exception as error:
+            reason = _summary_failure(error)
+            if failures is not None:
+                failures[language] = reason
+            logging.getLogger(__name__).warning("AI summary failed for %s (%s)", language, reason)
     if summaries:
         result.ai_summaries = summaries
         preferred = getattr(result, "report_locale", "zh") or "zh"

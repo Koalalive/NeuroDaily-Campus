@@ -114,10 +114,16 @@ def restore(archive: Path, target: Path, recipient: Path, identity: Path):
                 entry.mode = 0o700 if entry.isdir() else 0o600
             bundle.extractall(scratch, members=entries, filter="data")
         data = scratch / "data"
-        for file in data.rglob("*"):
-            if file.suffix in _SQLITE and file.is_file():
-                with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as database:
-                    _sqlite_check(database)
+        data.chmod(0o700)
+        for folder, directories, files in os.walk(data):
+            for name in directories:
+                (Path(folder) / name).chmod(0o700)
+            for name in files:
+                file = Path(folder) / name
+                file.chmod(0o600)
+                if file.suffix in _SQLITE:
+                    with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as database:
+                        _sqlite_check(database)
         target.mkdir(mode=0o700)
         data.rename(target)
 

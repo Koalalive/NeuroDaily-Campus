@@ -737,8 +737,37 @@ class LocalCampusAccountsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["reports"]), 50)
         self.assertEqual(result["latest_report"], live)
         self.assertIn("Fixture live report", (await owner.get("/report/latest")).text)
-        self.assertIn('/reports/' + demo, (await owner.get("/history")).text)
+        self.assertIn('/reports/' + demo, (await owner.get("/history", params={"include_demo": "true"})).text)
         self.assertIn("Fixture demo report", (await owner.get("/reports/" + demo)).text)
+
+    async def test_active_invite_and_history_filter_before_pagination(self):
+        owner, guest = self.client(), self.client()
+        await self.sign_in(owner, "alice")
+        await owner.put("/api/settings", json={"preset": "oncology", "scheduled": {"enabled": False}})
+        workspace, = self.root.glob("local-*")
+        output = workspace / "output"
+        output.mkdir(exist_ok=True)
+        report = "neurodaily_campus_20261213T000000Z-0123456789abcdef.html"
+        (output / report).write_text(
+            '<html data-campus-state="final"><meta name="nd-report-profile" content="oncology">Original report</html>')
+        for index in range(51):
+            newer = f"neurodaily_campus_20261214T000000Z-{index:016x}-demo.html"
+            (output / newer).write_text("<html>Sample report</html>")
+        invite = (await owner.post("/api/report-sharing")).json()["code"]
+        opened = await guest.post("/share/open", data={"code": invite, "latest": "1"})
+        self.assertEqual(opened.headers["location"], "/share/reports/" + report)
+        self.assertIn(report, (await guest.get("/share/reports")).text)
+        self.assertIn(report, (await owner.get("/history")).text)
+        all_runs = (await owner.get("/history", params={"include_demo": "true", "page": 2})).text
+        self.assertIn(report, all_runs)
+        self.assertIn("-demo.html", all_runs)
+        for index in range(51):
+            newer = f"neurodaily_campus_20261214T010000Z-{index:016x}.html"
+            (output / newer).write_text(
+                '<html data-campus-state="final"><meta name="nd-report-profile" content="oncology">Newer report</html>')
+        self.assertIn('page=2', (await guest.get("/share/reports")).text)
+        self.assertIn(report, (await guest.get("/share/reports", params={"page": 2})).text)
+        self.assertIn(report, (await owner.get("/history", params={"page": 2})).text)
 
     async def test_interrupted_scheduled_search_resumes_with_the_same_report_name(self):
         current = datetime(2026, 12, 6, 8, 5, tzinfo=CAMPUS_TZ)

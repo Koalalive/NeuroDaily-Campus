@@ -47,6 +47,8 @@ def _enrich_report(result, timings, live=None):
 
     from . import ai_summary, research_activity, sjtu_model, topic_map
 
+    summary_failures = {}
+
     def summarize(report):
         if report.config.output.get("ai_summary") is False:
             return
@@ -55,7 +57,8 @@ def _enrich_report(result, timings, live=None):
         if managed and not report.items:
             return
         if managed:
-            summaries = ai_summary.generate_all(report, settings, languages=(report.report_locale,))
+            summaries = ai_summary.generate_all(report, settings, languages=(report.report_locale,),
+                                                failures=summary_failures)
         else:
             summaries = ai_summary.generate_all(report, settings)
         if summaries:
@@ -85,7 +88,8 @@ def _enrich_report(result, timings, live=None):
                     state = "partial"
                     partial = True
             if live:
-                live.stage(stage, state, timings.get(stage))
+                reason = summary_failures.get(result.report_locale) if stage == "ai" else None
+                live.stage(stage, state, timings.get(stage), reason=reason)
     return partial
 
 

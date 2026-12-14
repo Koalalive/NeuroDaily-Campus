@@ -339,6 +339,49 @@ class CampusAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(query.match(Item("A case report of cardiomyopathy", kind="paper")).status, "miss")
         self.assertEqual({key for key, opts in profile.sources.items() if opts.get("enabled")}, {"pubmed", "trials"})
 
+    async def test_verified_proposal_survives_service_restart_until_discarded(self):
+        request = {"id": "6" * 36, "text": "只查 PubMed，生成一份检索配置。"}
+        reply = self.model_tool("check_topic_profile", {"candidate": self.document("Restart fixture")})
+        with (patch.object(assistant, "_model", new_callable=AsyncMock, return_value=reply),
+              patch.object(assistant, "validate_profile", return_value={"errors": [], "warnings": []})):
+            self.assertEqual((await self.client.post("/assistant/api/generation", json=request)).status_code, 202)
+            finished = await self.generation_result()
+        self.assertEqual(finished["state"], "ready")
+        url = "/assistant/api/draft/proposal/export"
+        headers = {"If-Match": '"' + finished["proposal_id"] + '"'}
+        before = await self.client.get(url, headers=headers)
+        self.assertEqual(before.status_code, 200)
+        assistant._sessions.clear()
+        restored = await self.client.get(url, headers=headers)
+        self.assertEqual(restored.status_code, 200)
+        self.assertEqual(restored.json(), before.json())
+        self.assertEqual((await self.client.get("/assistant/api/generation")).json(), finished)
+        card = (await self.client.get("/assistant/api/draft")).json()["proposal"]
+        discarded = await self.client.post("/assistant/api/draft/proposal/discard", json={
+            "proposal_id": card["id"], "revision": card["revision"], "confirmed": card["required"],
+        })
+        self.assertEqual(discarded.status_code, 200)
+        assistant._sessions.clear()
+        self.assertEqual((await self.client.get(url, headers=headers)).status_code, 404)
+
+    async def test_interrupted_generation_resumes_once_on_reconnect(self):
+        request = {"id": "7" * 36, "text": "只查 PubMed，生成一份检索配置。"}
+        reply = self.model_tool("check_topic_profile", {"candidate": self.document("Resume fixture")})
+        async def interrupted(*args, **kwargs):
+            await asyncio.Future()
+        with patch.object(assistant, "_model", side_effect=interrupted):
+            self.assertEqual((await self.client.post("/assistant/api/generation", json=request)).status_code, 202)
+            running = assistant._sessions[OWNER].generation.task
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+        assistant._sessions.clear()
+        with (patch.object(assistant, "_model", new_callable=AsyncMock, return_value=reply) as model,
+              patch.object(assistant, "validate_profile", return_value={"errors": [], "warnings": []})):
+            states = await asyncio.gather(*[self.client.get("/assistant/api/generation") for _ in range(3)])
+            self.assertTrue(all(response.json()["id"] == request["id"] for response in states))
+            self.assertEqual((await self.generation_result())["state"], "ready")
+            model.assert_awaited_once()
+
     async def test_campus_consumer_can_reconnect_and_download_scholar_json(self):
         data = self.root / "generation-facade"
         with patch.dict("os.environ", {"NEURODAILY_ASSISTANT_SOCKET": "/private-fixture.sock"}):

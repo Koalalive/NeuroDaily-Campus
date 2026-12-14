@@ -101,7 +101,7 @@ class SearchQueue:
                     WHERE attempt.workspace=summary.workspace AND attempt.filename=summary.filename
                     AND attempt.finished_at >= summary.finished_at
                 )
-                ORDER BY finished_at DESC LIMIT 50
+                ORDER BY finished_at DESC
             """, (workspace, workspace)).fetchall()
         return [json.loads(row[0]) for row in rows]
 

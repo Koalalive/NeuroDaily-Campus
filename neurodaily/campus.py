@@ -16,6 +16,7 @@ import tempfile
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from threading import Event, Lock
 from time import monotonic
@@ -80,6 +81,8 @@ AUTH_LOG = logging.getLogger("uvicorn.error")
 SEARCH_WORKERS = 2
 OPTIMIZATION_WORKERS = 2
 SEARCH_PENDING = 100
+REPORT_PAGE_SIZE = 50
+REPORT_RUNTIME_SECONDS = 600
 REPORT_CACHE_INPUT_LIMIT = 20 * 1024**2
 
 
@@ -298,6 +301,7 @@ async def _generate_report(workspace: Path, settings: CampusSettings, preset: di
                NEURODAILY_NO_OPEN="1", NEURODAILY_NO_METRICS="1", NEURODAILY_CAMPUS_SOURCE_SECONDS="150",
                PYTHONUTF8="1", TZ="Asia/Shanghai", OMP_NUM_THREADS="1",
                OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    env[sjtu_model.REPORT_DEADLINE_ENV] = str(monotonic() + REPORT_RUNTIME_SECONDS)
     if sandbox_target and broker:
         env[sjtu_model.BROKER_ENV] = campus_sandbox.SANDBOX_SOCKET
     elif not sandbox_target and sjtu_model.proxy_enabled():
@@ -347,7 +351,7 @@ async def _generate_report(workspace: Path, settings: CampusSettings, preset: di
         return await run_in_threadpool(campus_sandbox.publish_report, report_path, sandbox_target, revision) is not None
 
     try:
-        published = await asyncio.wait_for(wait_for_report(), timeout=600)
+        published = await asyncio.wait_for(wait_for_report(), timeout=REPORT_RUNTIME_SECONDS)
         if process.returncode != 0 or not published:
             raise RuntimeError("report process failed")
     finally:
@@ -504,6 +508,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                    "finished_at": now.isoformat(), "automatic": bool(job.daily), "evidence_ready": evidence_ready,
                    "attempt": attempt.attempts if attempt else 1, "duration_seconds": duration,
                    "report_ready": report_state(report) is not None, "item_count": progress.get("item_count", "—"),
+                   "summary_issue": progress.get("stages", {}).get("ai", {}).get("reason"),
                    "source_counts": {source: row["count"] for source, row in progress.get("sources", {}).items()
                                      if "count" in row}}
         queue_store.finish(workspace.name, job.filename, attempt, outcome)
@@ -1013,32 +1018,37 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 raise HTTPException(400, str(exc)) from None
 
     @app.get("/history", response_class=HTMLResponse)
-    async def history_page(request: Request):
+    async def history_page(request: Request, page: int = Query(1, ge=1, le=100000), include_demo: bool = False):
         workspace = await workspace_for(request)
         if workspace is None:
             return RedirectResponse("/", status_code=303)
-        names = set(_report_names(workspace))
-        rows = []
+        names = set(await run_in_threadpool(lambda: _report_names(workspace, limit=None)))
         results = await run_in_threadpool(queue_store.history, workspace.name)
         known = {value["filename"] for value in results}
         results.extend({"filename": name} for name in names - known)
+        results = [value for value in results if REPORT_NAME.fullmatch(value["filename"])]
+        formal = [value for value in results if not value["filename"].endswith("-demo.html")]
+        if formal and not include_demo:
+            results = formal
         for saved in results:
+            saved["finished_at"] = saved.get("finished_at") or _report_time(saved["filename"]).isoformat()
+        results.sort(key=lambda row: (datetime.fromisoformat(row["finished_at"].replace("Z", "+00:00")).timestamp(),
+                                      row["filename"], row.get("attempt", 0)), reverse=True)
+        offset = (page - 1) * REPORT_PAGE_SIZE
+        rows = []
+        for index, saved in enumerate(results[offset:offset + REPORT_PAGE_SIZE], offset + 1):
             name = saved["filename"]
-            if not REPORT_NAME.fullmatch(name):
-                continue
             progress = read_progress(workspace / "output" / name)
             available = name in names and saved.get("report_ready", True)
-            rows.append({**saved, "report_path": name if available else "",
+            rows.append({**saved, "id": index, "report_path": name if available else "",
                          "status": saved.get("status", "report_ready"),
                          "item_count": saved.get("item_count", progress.get("item_count", "—")),
-                         "finished_at": saved.get("finished_at") or _report_time(name).isoformat(),
+                         "summary_issue": saved.get("summary_issue") or progress.get("stages", {}).get("ai", {}).get("reason"),
                          "source_counts": saved.get("source_counts", {
                              source: row["count"] for source, row in progress.get("sources", {}).items() if "count" in row
                          })})
-        rows.sort(key=lambda row: row["finished_at"], reverse=True)
-        for index, row in enumerate(rows, 1):
-            row["id"] = index
-        return _workspace_page(render_workspace_history(rows, campus=True),
+        return _workspace_page(render_workspace_history(rows, campus=True, page=page, include_demo=include_demo,
+                                                        more=offset + REPORT_PAGE_SIZE < len(results)),
                                _language(workspace), framed=True)
 
     @app.get("/runs", response_class=HTMLResponse)
@@ -1674,9 +1684,12 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                    f"项目主页：{PROJECT_HOME}")
         return {"active": True, "code": code, "url": link, "message": message}
 
+    def shareable_reports(workspace: Path, profile: str | None = None):
+        return (name for name in _report_names(workspace, limit=None) if can_share(name, workspace, profile))
+
     @app.post("/api/report-sharing", status_code=201)
     def share_create(workspace: Path = Depends(require_workspace)):
-        latest = next((name for name in _report_names(workspace) if can_share(name, workspace)), None)
+        latest = next(shareable_reports(workspace), None)
         profile = (report_profile(workspace / "output" / latest) if latest else None) or get_config(workspace)["profile"]
         return share_details(invites.rotate(workspace.name, profile), profile)
 
@@ -1696,11 +1709,12 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         path = data_dir / key
         return (path, profile) if path.is_dir() and not path.is_symlink() else None
 
-    def share_page(*, error="", files=None, status=200):
+    def share_page(*, error="", files=None, status=200, page=1, more=False):
         headers = {"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
                    "Referrer-Policy": "no-referrer"}
-        return HTMLResponse(TEMPLATES.get_template("campus_share.html.j2").render(error=error, reports=files),
+        return HTMLResponse(TEMPLATES.get_template("campus_share.html.j2").render(
+            error=error, reports=files, page=page, more=more),
                             status_code=status, headers=headers)
 
     @app.get("/share", response_class=HTMLResponse)
@@ -1725,7 +1739,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         if values.get("latest") == ["1"] and WORKSPACE_NAME.fullmatch(owner):
             workspace = data_dir / owner
             if workspace.is_dir() and not workspace.is_symlink():
-                latest = next((name for name in _report_names(workspace) if can_share(name, workspace, profile)), None)
+                latest = await run_in_threadpool(lambda: next(shareable_reports(workspace, profile), None))
                 if latest:
                     destination += "/" + latest
         response = RedirectResponse(destination, status_code=303)
@@ -1750,14 +1764,18 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 and (not profile or report_profile(path) in {None, profile}))
 
     @app.get("/share/reports", response_class=HTMLResponse)
-    async def share_reports(request: Request):
+    async def share_reports(request: Request, page: int = Query(1, ge=1, le=100000)):
         invitation = await run_in_threadpool(shared_workspace, request)
         if invitation is None:
             return RedirectResponse("/share", status_code=303)
         workspace, profile = invitation
+        offset = (page - 1) * REPORT_PAGE_SIZE
+        names = await run_in_threadpool(lambda: list(islice(
+            shareable_reports(workspace, profile), offset, offset + REPORT_PAGE_SIZE + 1,
+        )))
         files = [{"filename": name, "time": _report_time(name).strftime("%Y-%m-%d %H:%M")}
-                 for name in _report_names(workspace) if can_share(name, workspace, profile)]
-        return share_page(files=files)
+                 for name in names[:REPORT_PAGE_SIZE]]
+        return share_page(files=files, page=page, more=len(names) > REPORT_PAGE_SIZE)
 
     @app.get("/share/reports/{filename}")
     async def share_report(filename: str, request: Request):

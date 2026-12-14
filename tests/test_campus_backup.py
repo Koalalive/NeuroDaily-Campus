@@ -1,4 +1,5 @@
 from contextlib import closing
+import os
 from pathlib import Path
 from shutil import which
 import sqlite3
@@ -39,7 +40,13 @@ class CampusBackupTests(unittest.TestCase):
                 snapshot = backup(data, root / "exports", cert, 14)
             self.assertNotIn(b"Fixture research document", snapshot.read_bytes())
             restored = root / "restored"
-            restore(snapshot, restored, cert, identity)
+            previous_mask = os.umask(0o022)
+            try:
+                restore(snapshot, restored, cert, identity)
+            finally:
+                os.umask(previous_mask)
+            self.assertEqual(restored.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((restored / "settings.json").stat().st_mode & 0o777, 0o600)
             with closing(sqlite3.connect(restored / "accounts.sqlite3")) as reader:
                 self.assertEqual(reader.execute("SELECT name FROM account").fetchall(), [("fixture",)])
                 self.assertEqual(reader.execute("SELECT username FROM accounts").fetchall(), [("fixture",)])

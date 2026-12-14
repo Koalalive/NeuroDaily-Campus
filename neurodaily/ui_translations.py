@@ -94,6 +94,14 @@ AI 摘要|AI summary|ИИ-резюме
 部分完成|Partially completed|Частично завершено
 中断|Interrupted|Прервано
 历史索引|History index|Индекс истории
+上一页|Previous page|Предыдущая страница
+下一页|Next page|Следующая страница
+同时查看演示|Include demos|Включить демонстрации
+仅显示正式检索|Show research runs|Показать рабочие запуски
+AI 摘要达到模型账号限额|The AI summary hit the account quota|Достигнут лимит аккаунта для ИИ-сводки
+AI 摘要模型队列繁忙|The AI summary queue was busy|Очередь ИИ-сводки перегружена
+AI 摘要模型响应超时|The AI summary model timed out|Истекло время ожидания ИИ-сводки
+AI 摘要模型请求失败|The AI summary request failed|Запрос ИИ-сводки завершился ошибкой
 已停止|Stopped|Остановлено
 停止检索|Stop search|Остановить поиск
 继续检索|Resume search|Продолжить поиск
