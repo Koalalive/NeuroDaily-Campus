@@ -55,7 +55,7 @@ try:
 except (TypeError, ValueError):
     _AI_CONCURRENCY = 0
 _AI_LIMIT = BoundedSemaphore(_AI_CONCURRENCY) if _AI_CONCURRENCY else None
-_MODEL_FAKE_IP_HOSTS = frozenset({"api.deepseek.com", "api.openai.com"})
+_MODEL_FAKE_IP_HOSTS = frozenset({"api.deepseek.com", "api.openai.com", "models.sjtu.edu.cn"})
 
 
 class _ModelTransport(_SourceTransport):

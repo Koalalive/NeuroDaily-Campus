@@ -8,6 +8,8 @@ def render_agent(*, campus: bool = False, assistant: bool = False) -> str:
     workbench = OPTIMIZATION_WORKBENCH
     if assistant:
         workbench = workbench.replace("/agent/builder", "/assistant")
+    elif campus:
+        workbench = workbench.replace('<a href="/agent/builder">新建配置</a>', '')
     return f"""<!doctype html>
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -19,7 +21,7 @@ def render_agent(*, campus: bool = False, assistant: bool = False) -> str:
 
 
 OPTIMIZATION_HEAD = """<link rel="stylesheet" href="/static/optimization/workbench.css?v=7">
-<script type="module" src="/static/optimization/workbench.js?v=14"></script>"""
+<script type="module" src="/static/optimization/workbench.js?v=19"></script>"""
 
 OPTIMIZATION_WORKBENCH = """
 <div id="optimization-workbench" data-workbench-version="5" data-no-i18n aria-labelledby="optimization-title">
@@ -32,6 +34,21 @@ OPTIMIZATION_WORKBENCH = """
   </header>
   <div class="optimization-columns">
     <div class="optimization-work-column">
+      <section class="optimization-card" aria-labelledby="optimization-versions-title">
+        <h4 id="optimization-versions-title" data-opt-text="versions"></h4>
+        <label for="optimization-version" data-opt-text="chooseVersion"></label>
+        <div class="optimization-actions">
+          <select id="optimization-version" disabled></select>
+          <button id="optimization-version-restore" type="button" data-opt-text="restoreVersion" disabled></button>
+          <button id="optimization-version-more" type="button" data-opt-text="moreVersions" hidden></button>
+          <button id="optimization-version-retry" type="button" data-opt-text="retry" hidden></button>
+        </div>
+        <p id="optimization-version-status" class="optimization-muted" role="status"></p>
+        <details id="optimization-version-preview" hidden>
+          <summary data-opt-text="diff"></summary>
+          <pre id="optimization-version-diff"></pre>
+        </details>
+      </section>
       <div class="optimization-chat-column">
         <div class="optimization-actions">
           <select id="optimization-conversations" hidden></select>
@@ -63,7 +80,7 @@ OPTIMIZATION_WORKBENCH = """
                        max="9007199254740991" aria-describedby="optimization-model-limit-hint">
               </label>
               <small id="optimization-model-limit-hint" data-opt-text="modelOutputLimitHint"></small>
-            <label><input id="optimization-use-report-feedback" type="checkbox">
+            <label><input id="optimization-use-report-feedback" type="checkbox" checked>
               <span data-opt-text="useReportFeedback"></span>
             </label>
               <label><input id="optimization-tradeoffs" type="checkbox">
@@ -90,6 +107,7 @@ OPTIMIZATION_WORKBENCH = """
           <button id="optimization-retry" type="button" data-opt-text="retry" hidden></button>
           <button id="optimization-cancel" type="button" data-opt-text="cancel" hidden></button>
           <button id="optimization-resume" type="button" data-opt-text="resume" hidden></button>
+          <button id="optimization-review-reassess" type="button" data-opt-text="reassess" hidden></button>
           <button id="optimization-reject" type="button" data-opt-text="reject" hidden></button>
           <button id="optimization-rollback" type="button" data-opt-text="rollback" hidden></button>
         </div>

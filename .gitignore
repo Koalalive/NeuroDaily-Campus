@@ -4,6 +4,10 @@ __pycache__/
 venv/
 *.egg-info/
 .DS_Store
+.omo/
+*.sqlite3
+*.sqlite3-*
+campus-data/
 
 # runtime output: generated reports, history DB, and logs are personal data
 output/

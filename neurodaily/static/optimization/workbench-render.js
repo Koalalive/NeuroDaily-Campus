@@ -1,4 +1,4 @@
-import {t} from './workbench-copy.js?v=9';
+import {t} from './workbench-copy.js?v=13';
 
 export const categories = ['all', 'paper', 'trial', 'news', 'industry', 'conference'];
 const categoryMap = {
@@ -428,11 +428,17 @@ export function renderReview(run, onAccept, mark, labels, modelSummary) {
       const sources = [...new Set([...(candidate.details?.unavailable_changed_sources || []),
         ...(candidate.details?.uncaptured_changed_sources || [])])];
       if (sources.length) blockers.push(t('draftUnavailableSources', {sources: sources.join('、')}));
+      if (candidate.unsupported_query_sources?.length) {
+        blockers.push(t('unsupportedQueries', {sources: candidate.unsupported_query_sources.join('、')}));
+      }
       card.append(element('p', [t(candidate.review_state), ...blockers].join(' '), 'optimization-muted'));
     }
     const baseline = candidate.baseline_metrics || candidate.comparison?.baseline_metrics || run.baseline_metrics || {};
     const data = candidate.metrics || {};
     const delta = candidate.delta || {};
+    if (Number.isFinite(data.cost) && candidate.details?.added_count === 0 && candidate.details?.lost_count === 0) {
+      card.append(element('p', t('sameTrialMatches'), 'optimization-muted'));
+    }
     const available = metrics.filter(([key]) => key in data);
     if (available.length) {
       const totals = element('dl', null, 'optimization-metrics');
@@ -476,7 +482,7 @@ export function renderReview(run, onAccept, mark, labels, modelSummary) {
     }
     if (candidate.details?.sources?.length) card.append(candidateSources(candidate.details.sources, candidateKey));
     if (candidate.diff) {
-      const changes = detail(t('diff'));
+      const changes = detail(t('diff'), true);
       changes.dataset.reviewSection = `${candidateKey}:diff`;
       const text = typeof candidate.diff === 'string' ? candidate.diff : JSON.stringify(candidate.diff, null, 2);
       changes.append(element('pre', text));
@@ -489,11 +495,13 @@ export function renderReview(run, onAccept, mark, labels, modelSummary) {
       download.download = 'neurodaily-optimization.config.json';
       card.append(download);
     }
-    if (!draft && run.status === 'review' && candidate.id && !run.labels_changed && !run.evidence_outdated) {
-      const accept = element('button', t('accept'));
+    const canAccept = !draft && run.status === 'review' && !run.configuration_changed && !run.labels_changed && !run.evidence_outdated;
+    const canApplyDraft = draft && run.status === 'completed' && !run.configuration_changed && !candidate.unsupported_query_sources?.length;
+    if (candidate.id && (canAccept || canApplyDraft)) {
+      const accept = element('button', t(canApplyDraft ? 'applyDraft' : 'accept'));
       accept.type = 'button';
       accept.dataset.action = 'accept';
-      accept.addEventListener('click', () => onAccept(candidate.id));
+      accept.addEventListener('click', () => onAccept(candidate.id, canApplyDraft));
       card.append(accept);
     }
     fragment.append(card);

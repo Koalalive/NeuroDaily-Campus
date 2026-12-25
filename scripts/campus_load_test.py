@@ -45,7 +45,7 @@ def launch_fixture(root: Path, listener: socket.socket, users: int, report_mib: 
     data.mkdir(mode=0o700)
     sample = root / "sample.html"
     paragraph = "<p>Example research record for an isolated load test.</p>\n"
-    sample.write_text("<!doctype html><title>Example report</title>" +
+    sample.write_text('<!doctype html><meta name="nd-report-profile" content="neuro"><title>Example report</title>' +
                       paragraph * (report_mib * 1024**2 // len(paragraph)), encoding="utf-8")
     fake_key = root / "fixture-model-key"
     fake_key.write_text("fixture-only", encoding="utf-8")
@@ -83,7 +83,7 @@ def launch_fixture(root: Path, listener: socket.socket, users: int, report_mib: 
     campus._ExpiringTokens = token_store
     readers, = stores
     scope = hashlib.sha256(json.dumps([origin, True, "", None]).encode()).hexdigest()
-    code = ReportInvites(data).rotate(workspaces[0], "neuroscience")
+    code = ReportInvites(data).rotate(workspaces[0], "neuro")
     (root / "fixture.json").write_text(json.dumps({
         "owner_tokens": [identities.issue_session(scope, workspace, "") for workspace in workspaces],
         "viewer_tokens": [readers.issue(invite_digest(code)) for _ in range(150)],
@@ -223,7 +223,8 @@ def main():
         server = subprocess.Popen([sys.executable, __file__, "_fixture", directory, str(listener.fileno()),
                                    str(options.users), str(options.report_mib)], pass_fds=(listener.fileno(),),
                                   env={**{key: os.environ[key] for key in ("PATH", "LANG", "TZ") if key in os.environ},
-                                       "HOME": directory, "NEURODAILY_HOME": directory})
+                                       "HOME": directory, "NEURODAILY_HOME": directory,
+                                       "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
         listener.close()
         try:
             for _ in range(120):

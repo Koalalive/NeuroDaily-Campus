@@ -91,10 +91,10 @@ class ReportInvites:
             db.execute("DELETE FROM report_invites WHERE workspace=?", (workspace,))
             db.execute("DELETE FROM report_invite_details WHERE workspace=?", (workspace,))
 
-    def lookup(self, digest: str) -> tuple[str, str | None] | None:
+    def lookup(self, digest: str) -> tuple[str, str] | None:
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""
                 SELECT workspace, profile FROM report_invites
-                LEFT JOIN report_invite_details USING (workspace, digest)
-                WHERE digest=?
+                JOIN report_invite_details USING (workspace, digest)
+                WHERE digest=? AND trim(profile)<>''
             """, (digest,)).fetchone()

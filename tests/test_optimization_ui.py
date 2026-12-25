@@ -10,6 +10,15 @@ from neurodaily.webapp import create_app
 
 
 class OptimizationWorkbenchTests(unittest.TestCase):
+    def test_campus_workbench_only_links_to_available_configuration_tools(self):
+        from neurodaily.optimization_ui import render_agent
+        local = BeautifulSoup(render_agent(), "html.parser")
+        self.assertIsNotNone(local.select_one('a[href="/agent/builder"]'))
+        campus = BeautifulSoup(render_agent(campus=True), "html.parser")
+        self.assertIsNone(campus.select_one('a[href="/agent/builder"], a[href="/assistant"]'))
+        campus = BeautifulSoup(render_agent(campus=True, assistant=True), "html.parser")
+        self.assertIsNotNone(campus.select_one('a[href="/assistant"]'))
+
     def test_local_workbench_preserves_manual_preview_and_serves_pinned_deep_chat(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = TestClient(create_app(str(Path(tmp) / "config.json")))
@@ -26,7 +35,7 @@ class OptimizationWorkbenchTests(unittest.TestCase):
             self.assertEqual(workbench["data-workbench-version"], "5")
             self.assertIsNone(workbench.select_one('#optimization-enabled'))
             feedback = workbench.select_one('#optimization-use-report-feedback[type="checkbox"]')
-            self.assertFalse(feedback.has_attr('checked'))
+            self.assertTrue(feedback.has_attr('checked'))
             self.assertIsNotNone(workbench.select_one('label[for="optimization-text"]'))
             self.assertIsNotNone(workbench.select_one("#optimization-status[role='status']"))
             limits = workbench.select_one("#optimization-max-sources")
@@ -46,7 +55,9 @@ class OptimizationWorkbenchTests(unittest.TestCase):
             self.assertIsNotNone(gate.select_one("#optimization-view-needed"))
             self.assertIsNotNone(gate.select_one("#optimization-reassess[disabled]"))
             self.assertIsNotNone(workbench.select_one("#optimization-handoff[hidden] #optimization-clear-handoff"))
-            script = page.select_one('script[src="/static/optimization/workbench.js?v=14"]')
+            self.assertIsNotNone(workbench.select_one('#optimization-version-restore[disabled]'))
+            self.assertIsNotNone(workbench.select_one('#optimization-version-retry[hidden]'))
+            script = page.select_one('script[src^="/static/optimization/workbench.js?"]')
             self.assertEqual(script["type"], "module")
             self.assertEqual(client.get(script["src"]).status_code, 200)
             bundle = client.get("/static/optimization/deep-chat.js")

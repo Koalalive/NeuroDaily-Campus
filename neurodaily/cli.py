@@ -795,6 +795,12 @@ def cmd_profile(args) -> int:
     from .config import Config, DEFAULT_CONFIG
     from .profile_exchange import export_profile, import_profile
     act = args.profile_action
+    if act in {"new", "path", "show"}:
+        try:
+            profile_path(args.name)
+        except ValueError as exc:
+            print(f"[neurodaily] {exc}", file=sys.stderr)
+            return 1
     if act == "list":
         names = list_profiles()
         print("\n".join(names) if names else "(no profiles yet)")
@@ -835,13 +841,10 @@ def cmd_profile(args) -> int:
 
     if act == "export":
         import os as _os
-        if args.name and _os.path.exists(args.name):
-            src = args.name
-        elif args.name:
-            src = profile_path(args.name)
-        else:
-            src = Config.default_path()
         try:
+            src = Config.default_path()
+            if args.name:
+                src = args.name if _os.path.exists(args.name) else profile_path(args.name)
             cfg = _load_cfg(src)
             if args.profile_id:
                 cfg.profile = args.profile_id
@@ -900,8 +903,8 @@ def cmd_profile(args) -> int:
 
     if act == "doctor":
         import os as _os
-        path = args.name if _os.path.exists(args.name) else profile_path(args.name)
         try:
+            path = args.name if _os.path.exists(args.name) else profile_path(args.name)
             cfg = _load_cfg(path)
         except Exception as exc:
             print(f"[neurodaily] doctor failed: {exc}", file=sys.stderr)
@@ -1321,7 +1324,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if profile:
         from .config_ops import profile_path
-        args.config = profile_path(profile)
+        try:
+            args.config = profile_path(profile)
+        except ValueError as exc:
+            parser.error(str(exc))
         if not os.path.isfile(args.config):
             parser.error(f"profile not found: {profile}")
     if args.config and args.cmd in {"run", "demo", "history", "mcp", "mail", "export", "launchd"}:

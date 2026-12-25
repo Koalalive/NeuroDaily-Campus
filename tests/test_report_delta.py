@@ -127,8 +127,10 @@ class ReportDeltaTests(TestCase):
         feedback = client.get("/api/optimization").json()["report_feedback"]
         self.assertEqual(feedback, [])
         self.assertEqual(client.get("/api/optimization").json()["labels"], [])
-        self.assertEqual(client.post("/api/optimization/plan", json={"text": "Use votes", "use_report_feedback": True})
+        self.assertEqual(client.post("/api/optimization/plan", json={"text": "Use votes"})
                          .json()["report_feedback"], {"enabled": True, "count": 1})
+        self.assertEqual(client.post("/api/optimization/plan", json={"text": "Use votes", "use_report_feedback": False})
+                         .json()["report_feedback"], {"enabled": False, "count": 0})
         self.assertEqual(Path(self.config_path).read_bytes(), original_config)
         self.config.profile = "oncology"
         self.config.save(self.config_path)

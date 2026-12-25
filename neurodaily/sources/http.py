@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import date
 from threading import BoundedSemaphore, Lock
 import os
 import time
@@ -327,7 +328,7 @@ def get(url: str, params: dict | None = None, timeout: float = DEFAULT_TIMEOUT,
 
 
 def parse_date_any(value: str | None) -> str:
-    if not value:
+    if not isinstance(value, str):
         return ""
     v = value.strip()
     if not v:
@@ -338,19 +339,18 @@ def parse_date_any(value: str | None) -> str:
         return parsedate_to_datetime(v).strftime("%Y-%m-%d")
     except Exception:
         pass
-    # handle common prefixes
-    v = v.split("T")[0].split(" ")[0].replace(".000Z", "").replace("Z", "")
-    if len(v) >= 10 and v[4] == "-":
-        # YYYY-MM-DD likely
-        pass
-    # If it looks like DD Mon YYYY -> convert
+    # A date without a time is not an RFC 2822 timestamp. Parse it before
+    # stripping the time component from ISO-style dates.
     months = {"Jan": "01", "Feb": "02", "Mar": "03", "Apr": "04", "May": "05",
               "Jun": "06", "Jul": "07", "Aug": "08", "Sep": "09", "Oct": "10",
               "Nov": "11", "Dec": "12"}
     parts = v.split()
-    if len(parts) == 3 and parts[1] in months:
-        return f"{parts[2]}-{months[parts[1]]}-{parts[0]:0>2}"
-    return v
+    if len(parts) == 3 and (month := months.get(parts[1].title())) and len(parts[2]) == 4:
+        try:
+            return date(int(parts[2]), int(month), int(parts[0])).isoformat()
+        except ValueError:
+            return ""
+    return v.split("T")[0].split(" ")[0].replace(".000Z", "").replace("Z", "")
 
 
 def strip_html(value: str, keep_breaks: bool = False) -> str:

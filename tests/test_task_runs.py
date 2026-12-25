@@ -739,6 +739,19 @@ class SearchTaskTests(unittest.TestCase):
             self.assertEqual(restarted.get(f"/api/ui/reports?after={new}").json(), {"reports": []})
             self.assertIn('lang="ru"', restarted.get(f"/history/{new}/report?ui=1").text)
 
+    def test_fresh_digest_uses_one_search_window_for_all_sources_and_the_report(self):
+        from neurodaily import digest
+
+        start = datetime(2026, 12, 13, 7, 59)
+        finish = datetime(2026, 12, 13, 8, 2)
+        with (mock.patch("neurodaily.digest.datetime") as clock,
+              mock.patch("neurodaily.digest._fetch_sources", return_value=([], [])) as fetch):
+            clock.now.side_effect = [start, finish]
+            result = digest.run(self.cfg, check_duplicate=False, record=False)
+        self.assertEqual(fetch.call_args.kwargs["as_of"], start.astimezone())
+        self.assertEqual(result.search_window["end"], "2026-12-13 07:59")
+        self.assertEqual(result.generated_at, finish.isoformat())
+
     def test_transient_source_failure_is_retried_three_rounds(self):
         from neurodaily.digest import _fetch_sources
         from neurodaily.models import Item

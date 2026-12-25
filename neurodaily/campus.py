@@ -58,7 +58,7 @@ from .search_lint import lint_config
 from .settings_page import render_settings
 from .ui_theme import inject_ui_theme
 from .ui_translations import UI_LANGUAGES, localize_document
-from .web_security import RequestPolicy
+from .web_security import RequestPolicy, RowId
 from .workspace_state import account_output
 
 AUTHORITY = "https://jaccount.sjtu.edu.cn/oauth2/"
@@ -365,7 +365,7 @@ async def _generate_report(workspace: Path, settings: CampusSettings, preset: di
 
 def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_secret: str = "",
                       *, allowed_accounts: frozenset[str] | None = None,
-                      local_auth: bool = False, sandbox: bool = False) -> FastAPI:
+                      local_auth: bool = False, sandbox: bool = False, example_invite: str = "") -> FastAPI:
     parsed = urlsplit(origin)
     port = parsed.port
     https = parsed.scheme == "https"
@@ -390,6 +390,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
     identities = Accounts(data_dir)
     accounts = identities if local_auth else None
     invites = ReportInvites(data_dir)
+    example_digest = invite_digest(example_invite)
     login_gate = AuthGate(3, 128)
     registration_gate = AuthGate(1, 64)
     audit_key = secrets.token_bytes(32)
@@ -451,12 +452,13 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         except (OSError, ValueError):
             LOG.warning("Could not persist campus run status")
 
+    def read_last_daily_run(workspace: Path) -> DailyRun | None:
+        return queue_store.daily(workspace.name) or _read_daily_run(workspace)
+
     def last_daily_run(workspace: Path) -> DailyRun | None:
-        if workspace in last_runs:
-            return last_runs[workspace]
-        attempt = queue_store.daily(workspace.name) or _read_daily_run(workspace)
-        last_runs[workspace] = attempt
-        return attempt
+        if workspace not in last_runs:
+            last_runs[workspace] = read_last_daily_run(workspace)
+        return last_runs[workspace]
 
     def schedule_status(workspace: Path) -> dict:
         saved = (workspace / "settings.json").is_file()
@@ -667,6 +669,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         return await asyncio.shield(task)
 
     async def run_schedules():
+        delayed = set()
         while True:
             current = campus_schedule.campus_now()
             for workspace in tuple(schedules):
@@ -675,7 +678,20 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 settings = schedules[workspace]
                 if settings.paused or not settings.scheduled.enabled or workspace_busy(workspace):
                     continue
-                last = last_daily_run(workspace)
+                if workspace not in last_runs:
+                    try:
+                        previous = await run_in_threadpool(read_last_daily_run, workspace)
+                        last_runs.setdefault(workspace, previous)
+                        delayed.discard(workspace)
+                    except (sqlite3.Error, OSError, ValueError) as exc:
+                        if workspace not in delayed:
+                            LOG.warning("Could not read daily run, retrying next poll (%s)", type(exc).__name__)
+                            delayed.add(workspace)
+                        continue
+                    # A manual admission or an edit may have happened during the read.
+                    if queue_full() or workspace_busy(workspace) or schedules.get(workspace) != settings:
+                        continue
+                last = last_runs[workspace]
                 slot = campus_schedule.next_slot(settings.scheduled, last, current)
                 if slot is None or slot[0] > current:
                     continue
@@ -813,6 +829,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                   username: str = "", mode: str = "", notice: str = ""):
         return HTMLResponse(TEMPLATES.get_template("campus.html.j2").render(
             local_auth=local_auth,
+            example_enabled=bool(example_digest),
             password_min=PASSWORD_MIN, password_max=PASSWORD_MAX, auth_error=error,
             register=register, username=username[:32], mode=mode, notice=notice),
             status_code=status_code)
@@ -1290,17 +1307,22 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         revision_dir = workspace / "output"
         previous = Config.from_dict(get_config(workspace))
         stored = _stored_settings(workspace)
+        if settings.paused and (not settings.scheduled.enabled or not stored.scheduled.enabled):
+            settings = settings.model_copy(update={"paused": False})
         if personal_preset is not None:
             stored.personal_presets[personal_preset["profile"]] = personal_preset
         payload = settings.model_dump()
         if stored.personal_presets:
             payload["personal_presets"] = stored.personal_presets
         _save_json(workspace / "settings.json", payload)
+        current = Config.from_dict(get_config(workspace))
         try:
             config_revisions.record_account_revision(revision_dir, previous)
-            config_revisions.record_account_revision(revision_dir, Config.from_dict(get_config(workspace)), origin, provenance)
+            config_revisions.record_account_revision(revision_dir, current, origin, provenance)
         except (OSError, sqlite3.Error):
             LOG.warning("Campus configuration revision indexing deferred")
+        if current.profile != previous.profile and (revision_dir / "search_optimization.db").is_file():
+            queue_optimization(workspace)
         schedules[workspace] = settings
         queued = pending.get(workspace)
         if queued and queued.daily and not daily_snapshot_current(workspace, queued):
@@ -1367,7 +1389,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         return JSONResponse({"ok": True}, headers={"ETag": _config_tag(data)})
 
     @app.get("/api/config/revisions")
-    def desktop_revisions(before: int | None = Query(None, ge=1, le=2**63-1),
+    def desktop_revisions(before: RowId | None = None,
                           workspace: Path = Depends(require_workspace)):
         cfg = Config.from_dict(get_config(workspace))
         config_revisions.record_account_revision(workspace / "output", cfg)
@@ -1375,7 +1397,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                 "current_revision": revision_for(cfg)}
 
     @app.get("/api/config/revisions/{revision_id}")
-    def desktop_revision(revision_id: int, workspace: Path = Depends(require_workspace)):
+    def desktop_revision(revision_id: RowId, workspace: Path = Depends(require_workspace)):
         try:
             metadata, document = config_revisions.account_revision(workspace / "output", revision_id)
         except LookupError as exc:
@@ -1387,7 +1409,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                             headers={"ETag": _config_tag(data)})
 
     @app.post("/api/config/revisions/{revision_id}/restore")
-    async def desktop_revision_restore(revision_id: int, request: Request, workspace: Path = Depends(require_workspace)):
+    async def desktop_revision_restore(revision_id: RowId, request: Request, workspace: Path = Depends(require_workspace)):
         if not request.headers.get("If-Match"):
             return JSONResponse({"error": "请先查看这个版本。"}, status_code=428)
         if conflict := configuration_conflict(request, workspace):
@@ -1684,13 +1706,18 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
                    f"项目主页：{PROJECT_HOME}")
         return {"active": True, "code": code, "url": link, "message": message}
 
-    def shareable_reports(workspace: Path, profile: str | None = None):
+    def shareable_reports(workspace: Path, profile: str):
         return (name for name in _report_names(workspace, limit=None) if can_share(name, workspace, profile))
 
     @app.post("/api/report-sharing", status_code=201)
-    def share_create(workspace: Path = Depends(require_workspace)):
-        latest = next(shareable_reports(workspace), None)
-        profile = (report_profile(workspace / "output" / latest) if latest else None) or get_config(workspace)["profile"]
+    def share_create(request: Request, workspace: Path = Depends(require_workspace)):
+        config = get_config(workspace)
+        version = request.headers.get("If-Match")
+        if version and version != _config_tag(config):
+            raise HTTPException(409, "设置已在其他页面修改，请重新加载后再生成邀请码。")
+        profile = config["profile"]
+        if not profile.strip():
+            raise HTTPException(400, "请先保存有名称的检索配置。")
         return share_details(invites.rotate(workspace.name, profile), profile)
 
     @app.delete("/api/report-sharing")
@@ -1698,7 +1725,7 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         invites.revoke(workspace.name)
         return {"active": False}
 
-    def shared_workspace(request: Request) -> tuple[Path, str | None] | None:
+    def shared_workspace(request: Request) -> tuple[Path, str] | None:
         digest = share_sessions.read(request.cookies.get(share_cookie, ""))
         invitation = invites.lookup(digest) if digest else None
         if not invitation:
@@ -1716,6 +1743,17 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         return HTMLResponse(TEMPLATES.get_template("campus_share.html.j2").render(
             error=error, reports=files, page=page, more=more),
                             status_code=status, headers=headers)
+
+    @app.get("/help", response_class=HTMLResponse)
+    async def campus_help():
+        return HTMLResponse(TEMPLATES.get_template("campus_help.html.j2").render(
+            local_auth=local_auth, example_enabled=bool(example_digest)))
+
+    @app.get("/share/example")
+    async def share_example():
+        if not example_digest or not await run_in_threadpool(invites.lookup, example_digest):
+            return share_page(error="示例日报暂未开放。你仍可使用其他邀请码查看共享日报。", status=404)
+        return RedirectResponse(f"/share?view=history#invite={example_invite}", status_code=303)
 
     @app.get("/share", response_class=HTMLResponse)
     async def share_landing():
@@ -1754,14 +1792,13 @@ def create_campus_app(data_dir: Path, origin: str, client_id: str = "", client_s
         response.delete_cookie(share_cookie, secure=https, httponly=True, samesite="lax")
         return response
 
-    def can_share(filename: str, workspace: Path, profile: str | None = None) -> bool:
+    def can_share(filename: str, workspace: Path, profile: str) -> bool:
         if not REPORT_NAME.fullmatch(filename) or filename.endswith("-demo.html"):
             return False
         if (active := jobs.get(workspace)) and active[0].filename == filename:
             return False
         path = workspace / "output" / filename
-        return (report_state(path) in {"final", "legacy"}
-                and (not profile or report_profile(path) in {None, profile}))
+        return report_state(path) in {"final", "legacy"} and report_profile(path) == profile
 
     @app.get("/share/reports", response_class=HTMLResponse)
     async def share_reports(request: Request, page: int = Query(1, ge=1, le=100000)):
@@ -1817,7 +1854,8 @@ def serve_campus(args) -> int:
                                 os.environ.get("NEURODAILY_JACCOUNT_CLIENT_ID", ""),
                                 os.environ.get("NEURODAILY_JACCOUNT_CLIENT_SECRET", ""),
                                 allowed_accounts=allowed, local_auth=auth == "local",
-                                sandbox=os.environ.get("NEURODAILY_CAMPUS_SANDBOX") == "bwrap")
+                                sandbox=os.environ.get("NEURODAILY_CAMPUS_SANDBOX") == "bwrap",
+                                example_invite=os.environ.get("NEURODAILY_CAMPUS_EXAMPLE_INVITE", ""))
         with (reserve_listeners("127.0.0.1", args.port) as listeners,
               file_lock(root.expanduser().resolve() / ".campus.lock", blocking=False) as acquired):
             if not acquired:

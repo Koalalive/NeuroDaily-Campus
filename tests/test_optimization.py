@@ -16,7 +16,7 @@ from neurodaily.config import DEFAULT_CONFIG, OPTIONAL_SOURCES
 from neurodaily.optimization import Optimizer, _drafts_from_message, _propose, pareto
 from neurodaily.optimization_api import router
 from neurodaily.optimization_evidence import CAPTURE_VERSION
-from neurodaily.optimization_store import LabelsChanged, Store
+from neurodaily.optimization_store import Conflict, LabelsChanged, Store
 from neurodaily.sources import BUILTIN, http as source_http
 
 
@@ -585,6 +585,73 @@ class SearchOptimizationTests(unittest.TestCase):
         self.assertEqual(downloaded["sources"], export_profile(self.base)["config"]["sources"])
         self.assertEqual(draft["review_state"], "draft_pending")
 
+    def test_unsupported_arxiv_query_never_runs_or_applies(self):
+        proposal = {"id": "ignored", "title": "Change arXiv query",
+                    "patch": {"sources": {"arxiv": {"query": 'ti:"cortex"'}}}}
+        run = self.optimizer.launch("Include cortex", rounds=1)
+        with (self.fake_trials(), patch("neurodaily.optimization._propose", return_value=[proposal]),
+              patch("neurodaily.optimization.evaluate_candidate") as evaluate):
+            self.optimizer.tick(Event())
+        evaluate.assert_not_called()
+        self.assertEqual(self.optimizer.state()["run"]["trial_count"], 0)
+
+        self.store.update(self.scope, run["id"], {"drafts": [proposal]})
+        archived = self.optimizer.state()["run"]["draft_candidate"]
+        self.assertEqual(archived["unsupported_query_sources"], ["arxiv"])
+        self.assertEqual(self.optimizer.export_candidate(run["id"], proposal["id"])["config"]["sources"]["arxiv"]["query"],
+                         'ti:"cortex"')
+        with self.assertRaisesRegex(Conflict, "适配器不执行"):
+            self.optimizer.command(run["id"], "apply-draft", proposal["id"])
+        self.assertEqual(self.optimizer.current()[1].version(), self.base.version())
+
+    def test_three_draft_rounds_only_trial_and_export_an_importable_candidate(self):
+        from fastapi import FastAPI
+        from neurodaily.profile_exchange import MAX_BYTES, import_profile
+
+        def proposal(title, patch):
+            return {"title": title, "patch": patch}
+
+        rounds = [
+            [proposal("Oversize", {"global_keywords": ["词" * 90000]}),
+             proposal("String switch", {"sources": {"pubmed": {"enabled": "false"}}})],
+            [proposal("Unknown discipline field", {"disciplines": [
+                {"name": "Memory", "keywords": ["memory"], "required_topic": "cortex"}]}),
+             proposal("Invalid query", {"search": {"query": "TI=("}})],
+            [proposal("Invalid Unicode", {"global_keywords": ["\ud800"]}),
+             proposal("Include memory", {"search": {"query": "TI=attention OR TI=memory"}})],
+        ]
+        run = self.optimizer.launch("Include memory", rounds=3)
+        with (self.fake_trials(), patch("neurodaily.optimization._propose", side_effect=rounds) as model,
+              patch("neurodaily.optimization.evaluate_candidate", return_value=result(1, 2)) as evaluate):
+            self.optimizer.tick(Event())
+        self.assertEqual(model.call_count, 3)
+        evaluate.assert_called_once()
+        state = self.optimizer.state()["run"]
+        self.assertEqual((state["round"], state["trial_count"], state["status"]), (3, 1, "review"))
+        candidate, = state["candidates"]
+        self.assertEqual(candidate["title"], "Include memory")
+        app = FastAPI()
+        app.include_router(router(self.optimizer))
+        download = TestClient(app).get(f'/api/optimization/runs/{run["id"]}/candidates/{candidate["id"]}/export')
+        self.assertEqual(download.status_code, 200)
+        self.assertLessEqual(len(download.content), MAX_BYTES)
+        imported, _ = import_profile(download.json(), self.base)
+        self.assertEqual(imported.search["query"], "TI=attention OR TI=memory")
+
+    def test_previously_stored_oversize_proposal_is_replaced_by_an_importable_fallback(self):
+        from neurodaily.profile_exchange import import_profile
+
+        run = self.optimizer.launch("Start with the existing profile", rounds=1)
+        self.store.update(self.scope, run["id"], {"status": "completed", "drafts": [{
+            "id": "oversize", "patch": {"global_keywords": ["词" * 90000]}, "title": "Oversize",
+        }]})
+        fallback = self.optimizer.state()["run"]["draft_candidate"]
+        self.assertNotEqual(fallback["id"], "oversize")
+        with self.assertRaises(LookupError):
+            self.optimizer.export_candidate(run["id"], "oversize")
+        imported, _ = import_profile(self.optimizer.export_candidate(run["id"], fallback["id"]), self.base)
+        self.assertEqual(imported.search["sort"], "relevance")
+
     def test_legacy_budget_termination_can_restart_under_the_same_run_id(self):
         run = self.optimizer.launch("Resume interrupted evidence", rounds=1)
         self.store.update(self.scope, run["id"], {"status": "completed", "stage": "done",
@@ -645,17 +712,16 @@ class SearchOptimizationTests(unittest.TestCase):
                 self.assertLessEqual(sent[0]["read"], 1)
                 self.assertEqual(use["reason"], None if stop_early else "online_time_budget_exhausted")
 
-    def test_report_feedback_requires_explicit_opt_in_and_is_frozen_in_the_plan(self):
+    def test_report_feedback_defaults_on_and_is_frozen_in_the_plan(self):
         self.store.record_feedback(self.scope, ["pmid:15"], False, "2026-11-11",
                                    report_id=20, record_key="article-token", title="Result", source="biorxiv",
                                    journal="", rules=["tag:test"])
         default = self.optimizer.plan("Check the topic")
-        self.assertEqual(default["report_feedback"], {"enabled": False, "count": 0})
-        opted_in = self.optimizer.plan("Check the topic", use_report_feedback=True)
-        self.assertEqual(opted_in["report_feedback"], {"enabled": True, "count": 1})
-        self.assertNotEqual(default["plan_fingerprint"], opted_in["plan_fingerprint"])
-        requested = self.optimizer.launch("Check the topic", use_report_feedback=True,
-                                         expected_plan_fingerprint=opted_in["plan_fingerprint"])
+        self.assertEqual(default["report_feedback"], {"enabled": True, "count": 1})
+        opted_out = self.optimizer.plan("Check the topic", use_report_feedback=False)
+        self.assertEqual(opted_out["report_feedback"], {"enabled": False, "count": 0})
+        self.assertNotEqual(default["plan_fingerprint"], opted_out["plan_fingerprint"])
+        requested = self.optimizer.launch("Check the topic", expected_plan_fingerprint=default["plan_fingerprint"])
         self.assertIn("biorxiv", requested["focus_sources"])
         self.assertEqual(requested["report_feedback"][0]["rules"], ["tag:test"])
         self.assertEqual(requested["report_feedback"][0]["report_id"], 20)

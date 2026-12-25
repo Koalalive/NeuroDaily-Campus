@@ -7,6 +7,7 @@ original URL. The source can be disabled from settings if Google News is blocked
 from __future__ import annotations
 
 from datetime import date, timedelta
+import re
 from urllib.parse import quote
 
 import feedparser
@@ -30,6 +31,7 @@ FALLBACK_FEEDS = (
     "https://www.sciencedaily.com/rss/mind_brain.xml",
     "https://www.sciencenews.org/topic/neuroscience/feed",
 )
+GENERAL_FEEDS = (FALLBACK_FEEDS[0], "https://www.science.org/rss/news_current.xml")
 _FALLBACK_CN_KEYWORDS = (
     "脑科学", "神经科学", "脑机接口", "脑电", "脑磁图",
     "功能磁共振", "神经影像", "大脑", "神经", "精神",
@@ -46,6 +48,15 @@ def _query(opts: dict) -> str:
     return " OR ".join(f"({str(q).strip()})" for q in queries if str(q).strip())
 
 
+def _profile_query(config, opts: dict) -> str:
+    query = _query(opts)
+    if config.profile != "neuro" and query == _query({}):
+        # A saved campus profile can inherit the default list of brain queries.
+        terms = config.all_keywords()[:10]
+        return _query({"queries": terms}) if terms else ""
+    return query
+
+
 def _fallback_news(config, opts, cutoff: str, end: str, limit: int) -> list[Item]:
     """Use public science RSS when Google News is blocked or empty.
 
@@ -53,21 +64,32 @@ def _fallback_news(config, opts, cutoff: str, end: str, limit: int) -> list[Item
     query's Chinese keywords are not meaningful on English science feeds, so
     the profile's global keywords are used for local relevance filtering.
     """
-    feeds = opts.get("fallback_feeds") or FALLBACK_FEEDS
+    query = _profile_query(config, opts)
+    custom = query != _query({})
+    defaults = GENERAL_FEEDS if custom else FALLBACK_FEEDS
+    feeds = opts.get("fallback_feeds") or defaults
     if not isinstance(feeds, (list, tuple)):
-        feeds = FALLBACK_FEEDS
+        feeds = defaults
     from ..security import validate_http_url
 
-    # The fallback feeds are already neuroscience-specific. Do not require
-    # the profile's narrow keyword set, or a valid feed can still yield zero.
-    keywords = [str(k).casefold() for k in (opts.get("fallback_keywords") or []) if str(k).strip()]
+    terms = opts.get("fallback_keywords") or []
+    if isinstance(terms, str):
+        terms = [terms]
+    keywords = [str(k).strip().casefold() for k in terms if str(k).strip()]
+    if custom and not keywords:
+        keywords = [part.strip(' ()"').casefold() for part in re.split(r"\s+OR\s+", query, flags=re.I)
+                    if part.strip(' ()"')]
+        if config.profile != "neuro":
+            keywords.extend(term.casefold() for term in config.all_keywords())
+        if not keywords:
+            return []
     out: list[Item] = []
     seen: set[str] = set()
     for feed_url in feeds:
         if not isinstance(feed_url, str) or not feed_url.strip():
             continue
         feed_keywords = keywords
-        if "chinanews.com.cn" in feed_url:
+        if not keywords and feed_url == FALLBACK_FEEDS[0]:
             feed_keywords = [term.casefold() for term in _FALLBACK_CN_KEYWORDS]
         try:
             validate_http_url(feed_url, resolve=False)
@@ -75,7 +97,7 @@ def _fallback_news(config, opts, cutoff: str, end: str, limit: int) -> list[Item
             continue
         # Built-in fallbacks are hardcoded trusted public feeds; user-supplied
         # feeds must pass through the SSRF transport.
-        trusted = feed_url in FALLBACK_FEEDS
+        trusted = feed_url in FALLBACK_FEEDS or feed_url in GENERAL_FEEDS
         response = get(feed_url, timeout=15.0, retries=1, user_agent="Mozilla/5.0 NeuroDaily",
                        untrusted_url=not trusted)
         if response is None:
@@ -116,13 +138,13 @@ def fetch(config, logger=None) -> list[Item]:
     opts = config.source_opts("google_news_zh")
     if opts.get("enabled", True) is False:
         return []
-    query = _query(opts)
+    query = _profile_query(config, opts)
     if not query:
         return []
     lookback = max(1, int(opts.get("lookback_days", 2)))
     today = date.today()
     fixed = fixed_bounds(opts)
-    cutoff, end = fixed or ((today - timedelta(days=lookback)).isoformat(), "9999-12-31")
+    cutoff, end = fixed or ((today - timedelta(days=lookback)).isoformat(), today.isoformat())
     # This endpoint only has a relative lookback. Fetch far enough back to
     # reach the fixed start, then apply the original upper bound locally.
     request_days = max(lookback, (today - date.fromisoformat(cutoff)).days + 1) if fixed else lookback
@@ -131,20 +153,17 @@ def fetch(config, logger=None) -> list[Item]:
            "&hl=zh-CN&gl=CN&ceid=CN:zh-Hans")
     record_query(f"Google News 中文 · {cutoff}–{end}" if fixed else f"Google News 中文 · {lookback} 天")
     response = get(url, timeout=20.0, retries=1, user_agent="Mozilla/5.0 NeuroDaily")
-    if response is None:
+    parsed = None
+    if response is not None:
+        try:
+            parsed = feedparser.parse(response.content)
+        except Exception:
+            pass
+    if not parsed or not parsed.get("version"):
         fallback = _fallback_news(config, opts, cutoff, end, limit)
-        if fallback:
-            record_failure("Google News 不可达，已使用公开 RSS fallback")
-            return fallback
-        return []
-    try:
-        parsed = feedparser.parse(response.content)
-    except Exception:
-        record_failure("Google News 中文 RSS 解析失败")
-        return []
-    if not parsed.get("version"):
-        record_failure("Google News 中文未返回有效 RSS")
-        return []
+        reason = "Google News 不可达" if response is None else "Google News 中文未返回有效 RSS"
+        record_failure(reason + ("，已使用公开 RSS fallback" if fallback else ""))
+        return fallback
     record_candidates(len(parsed.entries))
     items: list[Item] = []
     seen: set[str] = set()
@@ -153,10 +172,10 @@ def fetch(config, logger=None) -> list[Item]:
         link = entry.get("link", "")
         if not title or not link or link in seen:
             continue
-        seen.add(link)
         published = parse_date_any(entry.get("published") or entry.get("updated"))
         if published and not cutoff <= published <= end:
             continue
+        seen.add(link)
         source = strip_html(entry.get("source", {}).get("title", "") if isinstance(entry.get("source"), dict) else "")
         # Google News appends " - Publisher" to titles.
         if source and title.endswith(" - " + source):

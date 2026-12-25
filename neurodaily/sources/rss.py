@@ -93,7 +93,7 @@ def _parse_feed(url: str, kind: str, *, preview: bool = False) -> list[Item]:
             authors=[a.get("name", "") for a in e.get("authors", []) if a.get("name")],
             source="policy",
             kind=kind,
-            date=parse_date_any(e.get("published", e.get("updated", ""))),
+            date=parse_date_any(e.get("published") or e.get("updated")),
             doi=_doi(e) if kind == "paper" else "",
             tags=[],
             extra=extra,

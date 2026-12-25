@@ -22,7 +22,7 @@ class DisciplineModel(BaseModel):
     mesh_terms: list[str] = Field(default_factory=list)
     bio_cats: list[str] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
-    enabled: bool = True
+    enabled: bool = Field(True, strict=True)
 
     @model_validator(mode="after")
     def _non_empty_when_enabled(self):
@@ -66,9 +66,10 @@ class JournalModel(BaseModel):
 
 class SourceModel(BaseModel):
     model_config = ConfigDict(extra="allow")
-    enabled: bool = True
-    max_results: int = Field(0, ge=0, le=1_000_000)
-    lookback_days: int = Field(2, ge=1, le=365)
+    enabled: bool = Field(True, strict=True)
+    max_results: int = Field(0, ge=0, le=1_000_000, strict=True)
+    lookback_days: int = Field(2, ge=1, le=365, strict=True)
+    filter_keywords: list[str] = Field(default_factory=list)
     # generic (config-defined) sources
     type: str | None = None
     url: str | None = None
@@ -131,6 +132,24 @@ class ConfigModel(BaseModel):
     journals: list[JournalModel] = Field(default_factory=list)
     search: SearchModel = Field(default_factory=SearchModel)
 
+    @field_validator("profile")
+    @classmethod
+    def _named_profile(cls, profile):
+        if not profile.strip():
+            raise ValueError("profile name must not be blank")
+        return profile
+
+    @field_validator("windows")
+    @classmethod
+    def _retrieval_windows(cls, windows):
+        from .config import WINDOW_HOUR_FIELDS
+
+        for field in (*WINDOW_HOUR_FIELDS, "other_lookback_hours", "other_lookback_days"):
+            maximum = 365 if field == "other_lookback_days" else 8760
+            if field in windows and (type(windows[field]) is not int or not 1 <= windows[field] <= maximum):
+                raise ValueError(f"{field} must be an integer between 1 and {maximum}")
+        return windows
+
 
 def validate(data: dict) -> list[str]:
     """Return a list of human-readable errors; empty means valid."""
@@ -145,7 +164,9 @@ def validate(data: dict) -> list[str]:
             out.append(f"{loc}: {err.get('msg', 'invalid')}")
         return out
     try:
-        json.dumps(data, allow_nan=False)
+        json.dumps(data, allow_nan=False, ensure_ascii=False).encode("utf-8")
+    except UnicodeError:
+        return ["configuration must contain valid UTF-8 text"]
     except (TypeError, ValueError):
         return ["configuration must contain only finite JSON values"]
     return []

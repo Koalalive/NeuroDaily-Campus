@@ -158,7 +158,6 @@ AI 摘要模型请求失败|The AI summary request failed|Запрос ИИ-св
 导出已保存的配置|Export saved configuration|Экспорт сохранённой конфигурации
 导入配置文件|Import configuration|Импорт конфигурации
 确认导入|Confirm import|Подтвердить импорт
-打开检索配置助手|Open profile assistant|Открыть помощник по настройке профиля
 检索配置版本历史|Profile revision history|История версий профиля
 恢复会创建一条新版本，保留应用设置。|Restoring creates a new research revision and preserves app settings.|Восстановление создаёт версию профиля и сохраняет настройки приложения.
 加载更早版本|Load older revisions|Загрузить более ранние версии

@@ -42,6 +42,16 @@ def fixture():
 
 
 class ProfileExchangeTests(unittest.TestCase):
+    def test_boolean_and_numeric_strings_cannot_change_the_meaning_of_imported_rules(self):
+        for key, change in [
+            ("sources", {"pubmed": {"enabled": "false"}}),
+            ("disciplines", [{"name": "Brain", "keywords": ["brain"], "enabled": "false"}]),
+            ("sources", {"pubmed": {"lookback_days": True}}),
+            ("windows", {"daily_trials_hours": 0}),
+        ]:
+            with self.subTest(key=key, change=change), self.assertRaises(ValueError):
+                import_profile({**fixture(), key: change}, DEFAULT_CONFIG())
+
     def test_export_is_single_portable_json(self):
         cfg = Config.from_dict(fixture())
         doc = export_profile(cfg)
@@ -125,3 +135,13 @@ class ProfileCliTests(unittest.TestCase):
         path.write_text(json.dumps({"profile": "x", "disciplines": []}), encoding="utf-8")
         r = self.run_cli("profile", "validate", str(path))
         self.assertEqual(r.returncode, 1)
+
+    def test_named_profiles_are_single_filenames(self):
+        for name in ("topic/variant", r"topic\variant", "  "):
+            with self.subTest(name=name):
+                result = self.run_cli("profile", "new", name)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Traceback", result.stderr)
+        result = self.run_cli("profile", "new", "重症医学")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / "config" / "profiles" / "重症医学.json").is_file())

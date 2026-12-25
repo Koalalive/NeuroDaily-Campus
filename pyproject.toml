@@ -19,7 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 topics = ["scikit-learn>=1.4"]
 mcp = ["mcp>=1.30,<2"]
-test = ["beautifulsoup4>=4.12", "soupsieve>=4.0"]
+test = ["beautifulsoup4>=4.12", "soupsieve>=4.0", "tomli>=2.0; python_version < '3.11'"]
 
 [project.scripts]
 neurodaily = "neurodaily.cli:main"
@@ -32,4 +32,14 @@ build-backend = "setuptools.build_meta"
 include = ["neurodaily*"]
 
 [tool.setuptools.package-data]
-neurodaily = ["templates/*.j2", "data/presets/*.json", "data/conferences.json", "data/search_quality_sample.json", "data/natural_earth_*.json", "static/optimization/*", "static/report/*", "static/campus/*"]
+neurodaily = [
+    "templates/*.j2",
+    "data/presets/*.json",
+    "data/conferences.json",
+    "data/onthisday_deep.json",
+    "data/search_quality_sample.json",
+    "data/natural_earth_*.json",
+    "static/optimization/*",
+    "static/report/*",
+    "static/campus/*",
+]

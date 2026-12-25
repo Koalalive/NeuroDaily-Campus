@@ -80,7 +80,7 @@ def _entry_date(entry) -> str:
                 return f"{st.tm_year:04d}-{st.tm_mon:02d}-{st.tm_mday:02d}"
             except Exception:
                 pass
-    return parse_date_any(entry.get("published", entry.get("updated", "")))
+    return parse_date_any(entry.get("published") or entry.get("updated"))
 
 
 def fetch_rss(name: str, config, logger=None) -> list[Item]:

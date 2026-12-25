@@ -20,12 +20,21 @@ def _source_definitions() -> dict:
     return definitions
 
 
+def _explicit_sources(sources: dict) -> dict:
+    # Missing built-in adapters otherwise default to enabled at fetch time.
+    # Keep unlisted sources available in settings without querying them.
+    return {name: sources[name] if name in sources else {**deepcopy(options), "enabled": False}
+            for name, options in _source_definitions().items()}
+
+
 def workspace_config(settings, preset: dict) -> dict:
     """Return exactly the settings that the campus job will use."""
     config = DEFAULT_CONFIG().to_dict()
     config.update(deepcopy(preset))
     if settings.configuration:
         config.update(deepcopy(settings.configuration))
+        if "sources" in settings.configuration:
+            config["sources"] = _explicit_sources(config["sources"])
     else:
         if settings.keywords:
             config["global_keywords"] = settings.keywords
@@ -61,7 +70,7 @@ def clean_configuration(draft: dict) -> dict:
             kinds = clean["sources"].get(name, {}).get("feed_kinds", {})
             baseline["feed_kinds"] = {url: kinds[url] for url in clean["policy_feeds"] if url in kinds}
         clean_sources[name] = baseline
-    clean["sources"] = clean_sources
+    clean["sources"] = _explicit_sources(clean_sources)
     require_discovery_source(Config.from_dict(clean))
     for url in draft.get("policy_feeds", []):
         validate_http_url(url, allow_private=False, resolve=False)
@@ -70,14 +79,16 @@ def clean_configuration(draft: dict) -> dict:
             validate_http_url(journal["rss"], allow_private=False, resolve=False)
 
     output = draft.get("output", {})
-    clean["output"] = {key: output[key] for key in ("topic_map", "topic_ai_labels", "topic_concurrency")
+    for name in ("topic_map", "topic_ai_labels", "ai_summary", "geo_enabled"):
+        if name in output and type(output[name]) is not bool:
+            raise ValueError(f"output.{name} 必须为开关值。")
+    if "topic_concurrency" in output:
+        concurrency = output["topic_concurrency"]
+        if type(concurrency) is not int or not 1 <= concurrency <= 4:
+            raise ValueError("主题标签并发数应为 1–4 的整数。")
+    clean["output"] = {key: output[key] for key in ("topic_map", "topic_ai_labels", "topic_concurrency",
+                                                   "ai_summary", "geo_enabled")
                        if key in output}
-    if "ai_summary" in output:
-        clean["output"]["ai_summary"] = output["ai_summary"] is not False
-    if "geo_enabled" in output:
-        if not isinstance(output["geo_enabled"], bool):
-            raise ValueError("AI 地理定位必须为开关值。")
-        clean["output"]["geo_enabled"] = output["geo_enabled"]
     on_this_day = draft.get("scheduled", {}).get("on_this_day") or {}
     if not isinstance(on_this_day, dict):
         raise ValueError("需要有效的‘历史上的今天’设置。")

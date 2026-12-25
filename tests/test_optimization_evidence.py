@@ -1,9 +1,14 @@
 from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
 from neurodaily.config import Config, DEFAULT_CONFIG, OPTIONAL_SOURCES
-from neurodaily.optimization_evidence import capture_evidence, evaluate_candidate, public_evidence, verify_candidate
+from neurodaily.optimization import Optimizer
+from neurodaily.optimization_evidence import capture_evidence, evaluate_candidate, evidence_plan, public_evidence, verify_candidate
+from neurodaily.optimization_store import Store
 from neurodaily.presets import research_presets
 from neurodaily.schema import validate
 from neurodaily.sources import BUILTIN, arxiv, biorxiv, conferences, fda, gdelt, pubmed, trials
@@ -35,6 +40,51 @@ def _fetch(config, name, start, end, *, broad=False):
 
 
 class OptimizationEvidenceTests(TestCase):
+    def test_review_uses_corrected_labels_without_repeating_source_or_model_requests(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            _one_source().save(str(path))
+            engine = Optimizer(str(path), Store(Path(directory) / "workbench.db"))
+            scope, _ = engine.current()
+            for label in _LABELS:
+                engine.store.label(scope, label["ids"], label["relevant"])
+            change = {"title": "Include memory", "patch": {"search": {"query": "TI=attention OR TI=memory"}}}
+            with (patch("neurodaily.optimization.evidence_plan", side_effect=lambda *args, **kwargs:
+                        evidence_plan(*args, today=date(2026, 11, 24), **kwargs)),
+                  patch("neurodaily.optimization._propose", return_value=[change]) as model,
+                  patch("neurodaily.optimization_evidence._fetch", side_effect=_fetch) as source):
+                run = engine.launch("Include memory reports", rounds=1, max_sources=1)
+                engine.tick(Event())
+                before = engine.state()["run"]
+                self.assertEqual(before["status"], "review")
+                source_requests = source.call_count
+                engine.store.label(scope, ["pmid:3"], False)
+                self.assertTrue(engine.state()["run"]["labels_changed"])
+                engine.command(run["id"], "reassess")
+                changed = _one_source()
+                changed.search = {"query": "TI=cortex"}
+                changed.save(str(path))
+                engine.tick(Event())
+                self.assertTrue(engine.state()["run"]["configuration_changed"])
+                _one_source().save(str(path))
+                self.assertTrue(engine.state()["run"]["labels_changed"])
+                engine.command(run["id"], "reassess")
+                engine.tick(Event())
+                after = engine.state()["run"]
+                self.assertEqual(after["status"], "review")
+                self.assertFalse(after["labels_changed"])
+                self.assertEqual(after["candidates"][0]["id"], before["candidates"][0]["id"])
+                self.assertGreater(after["candidates"][0]["delta"]["recall"], before["candidates"][0]["delta"]["recall"])
+                engine.store.label(scope, ["pmid:3"], True)
+                engine.store.label(scope, ["pmid:4"], False)
+                engine.command(run["id"], "reassess")
+                engine.tick(Event())
+                after = engine.state()["run"]
+                self.assertEqual(after["status"], "completed")
+                self.assertEqual(after["candidates"], [])
+                self.assertEqual(source.call_count, source_requests)
+                model.assert_called_once()
+
     @patch("neurodaily.optimization_evidence._fetch", side_effect=_fetch)
     def test_shared_capture_retains_citations_and_disjoint_evaluation_windows(self, mocked_fetch):
         baseline = _one_source()

@@ -119,7 +119,8 @@ def record_account_revision(directory: Path, config: Config, origin="existing", 
 
 def account_revisions(directory: Path, *, before=None, limit=50):
     with _connection(directory / "config_revisions.db") as conn:
-        rows = conn.execute("""SELECT * FROM revisions WHERE slot='account'
+        rows = conn.execute("""SELECT id, revision, profile, created_at, origin, provenance
+                             FROM revisions WHERE slot='account'
                              AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?""", (before, before, limit))
         return [_metadata(row) for row in rows]
 

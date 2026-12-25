@@ -41,6 +41,7 @@ from .settings_page import render_settings, DASHBOARD_SETTINGS_LINK
 from .run_page import render_run_page
 from .ui_translations import UI_LANGUAGES, localize_document
 from .ui_theme import inject_ui_theme, workspace_css as _css
+from .web_security import RequestPolicy, RowId
 from . import __version__, history as hist, task_runs
 
 
@@ -93,7 +94,8 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
     from .optimization import Optimizer
     from .optimization_api import router as optimization_router, worker as optimization_worker
     from .report_feedback import router as feedback_router
-    from .web_security import RequestPolicy
+    from .config_builder import ConfigBuilder
+    from .config_builder_api import router as config_builder_router
 
     optimizer = Optimizer(config_path)
 
@@ -123,6 +125,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
     app = FastAPI(title="NeuroDaily", version=__version__, lifespan=lifespan)
     app.add_middleware(RequestPolicy, password=web_password, allowed_hosts=allowed_hosts, public_origin=public_origin)
     app.include_router(optimization_router(optimizer))
+    app.include_router(config_builder_router(ConfigBuilder(config_path)))
     app.include_router(feedback_router(optimizer))
     assets = Path(__file__).resolve().parent / "static" / "optimization"
     app.mount("/static/optimization", StaticFiles(directory=assets, check_dir=False), name="optimization_assets")
@@ -549,7 +552,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                              "force": force, "started_at": attempt["started_at"]})
 
     @app.post("/api/run/{run_id}/resume")
-    def api_resume_run(run_id: int, background_tasks: BackgroundTasks):
+    def api_resume_run(run_id: RowId, background_tasks: BackgroundTasks):
         cfg = _cfg()
         row = hist.get_run(run_id)
         task = row and row["task"]
@@ -570,7 +573,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         return JSONResponse({"status": "started", "task_id": run_id})
 
     @app.post("/api/run/{run_id}/cancel")
-    def api_cancel_run(run_id: int):
+    def api_cancel_run(run_id: RowId):
         if not task_runs.request_cancel(run_id):
             return JSONResponse({"error": "此任务当前无法停止。"}, status_code=409)
         return JSONResponse({"status": "cancelling", "task_id": run_id}, status_code=202)
@@ -631,6 +634,12 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         from .optimization_ui import render_agent
 
         return _page(render_agent())
+
+    @app.get("/agent/builder", response_class=HTMLResponse)
+    def builder_page():
+        from .config_builder_ui import render_builder
+
+        return _page(render_builder())
 
     @app.get("/archive", response_class=HTMLResponse)
     def archive_page():
@@ -732,7 +741,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         return research_presets()
 
     @app.get("/api/config/revisions")
-    def api_config_revisions(limit: int = Query(50, ge=1, le=100), before: int | None = Query(None, ge=1)):
+    def api_config_revisions(limit: int = Query(50, ge=1, le=100), before: RowId | None = None):
         from .config_revisions import list_revisions
 
         current, rows = list_revisions(config_path, limit=limit, before=before)
@@ -740,7 +749,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                             headers=_config_headers(current))
 
     @app.get("/api/config/revisions/{revision_id}")
-    def api_config_revision(revision_id: int):
+    def api_config_revision(revision_id: RowId):
         from .config_ops import _diff
         from .config_revisions import get_revision
         from .profile_exchange import export_profile
@@ -756,7 +765,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                             headers=_config_headers(current))
 
     @app.post("/api/config/revisions/{revision_id}/restore")
-    def api_config_restore(revision_id: int, request: Request):
+    def api_config_restore(revision_id: RowId, request: Request):
         from .config_revisions import get_revision
         from .profile_exchange import restore_research_config
         from .schema import validate
@@ -1242,7 +1251,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
 
     @app.get("/api/history/compare")
     @app.get("/history/compare", response_class=HTMLResponse)
-    def history_compare(request: Request, before: int, after: int):
+    def history_compare(request: Request, before: RowId, after: RowId):
         older, newer = hist.get_run(before), hist.get_run(after)
         if not older or not newer:
             return JSONResponse({"error": "所选历史记录不存在"}, status_code=404)
@@ -1277,7 +1286,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                 "<a href='/history'>返回历史</a></main></body></html>")
 
     @app.get("/api/history/{run_id}")
-    def api_history_detail(run_id: int, summary: bool = False):
+    def api_history_detail(run_id: RowId, summary: bool = False):
         row = hist.get_run(run_id, include_snapshot=not summary)
         if row and summary:
             return JSONResponse(task_runs.report_progress(row, row["task"]), headers={"Cache-Control": "no-store"})
@@ -1287,7 +1296,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         return JSONResponse(row) if row else JSONResponse({"error": "记录不存在"}, status_code=404)
 
     @app.get("/history/{run_id}/report")
-    def history_task_report(run_id: int, ui: bool = False, full: bool = False):
+    def history_task_report(run_id: RowId, ui: bool = False, full: bool = False):
         row = hist.get_run(run_id, include_snapshot=False)
         task = row and row["task"]
         if task and task["report_ready"] and Path(task["report_file"]).is_file():
@@ -1302,7 +1311,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         return response
 
     @app.post("/api/history/{run_id}/delivery/{destination}/retry")
-    def api_delivery_retry(run_id: int, destination: str):
+    def api_delivery_retry(run_id: RowId, destination: str):
         from .delivery import retry_delivery
         guard = task_runs.acquire()
         if guard is None:
@@ -1322,7 +1331,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
                 return JSONResponse({"error": str(exc)}, status_code=409)
 
     @app.get("/history/{run_id}", response_class=HTMLResponse)
-    def history_detail(run_id: int, ui: bool = False):
+    def history_detail(run_id: RowId, ui: bool = False):
         r = hist.get_run(run_id)
         if not r:
             return HTMLResponse("<h3>run not found</h3>", status_code=404)
@@ -1363,7 +1372,7 @@ def create_app(config_path: str | None = None, *, desktop: bool = False,
         return JSONResponse({"count": len(runs), "runs": runs})
 
     @app.delete("/api/history/{run_id}")
-    def api_history_delete(run_id: int):
+    def api_history_delete(run_id: RowId):
         guard = task_runs.acquire()
         if guard is None:
             return JSONResponse({"error": "任务正在运行。"}, status_code=409)

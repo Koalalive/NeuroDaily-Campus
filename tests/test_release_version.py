@@ -9,6 +9,16 @@ from scripts import verify_release_version as release
 
 
 class ReleaseVersionTests(unittest.TestCase):
+    def test_wheel_declares_report_data_and_browser_assets(self):
+        package = release.ROOT / "neurodaily"
+        config = release._toml(release.ROOT / "pyproject.toml")
+        patterns = config["tool"]["setuptools"]["package-data"]["neurodaily"]
+        declared = {path for pattern in patterns for path in package.glob(pattern)}
+        required = {path for folder in ("data", "templates", "static")
+                    for path in (package / folder).rglob("*")
+                    if path.is_file() and not path.name.startswith(".") and path.suffix != ".pyc"}
+        self.assertEqual(sorted(str(path.relative_to(package)) for path in required - declared), [])
+
     def test_release_order_and_retry(self):
         published = {"tag_name": "v1.0.7", "draft": False, "prerelease": False}
         self.assertFalse(release.should_publish([published], "v1.0.7"))

@@ -32,6 +32,11 @@ def profiles_dir() -> str:
 
 
 def profile_path(name: str) -> str:
+    # Profile identifiers are single names on all supported platforms. Commands
+    # accepting an explicit path handle it separately, before calling this helper.
+    if (not isinstance(name, str) or not name.strip() or name in {".", ".."}
+            or any(c in name for c in '/\\:\0') or not name.isprintable()):
+        raise ValueError("profile name must be a single non-empty filename")
     return os.path.join(profiles_dir(), f"{name}.json")
 
 

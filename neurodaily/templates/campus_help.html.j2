@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN" class="editorial-campus">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>使用帮助 · 神通寰宇</title>
+  <link rel="icon" href="/campus-assets/logo.png" type="image/png">
+  <link rel="stylesheet" href="/campus-assets/campus.css">
+  <style>.editorial-campus { {% include "editorial_theme.css.j2" %} }</style>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/">
+      <img src="/campus-assets/logo.png" width="44" height="44" alt="">
+      <span><strong>神通寰宇</strong><small>NeuroDaily 校园版</small></span>
+    </a>
+  </header>
+  <main class="auth-layout">
+    <div class="auth-intro">
+      <img src="/campus-assets/logo.png" width="256" height="256" alt="">
+      <h2>从研究兴趣到<br>每日科研动态</h2>
+      <p>个性化追踪论文、临床试验、新闻与政策、产业进展和学术会议。</p>
+    </div>
+    <section class="auth-panel" aria-labelledby="help-title">
+      <h1 id="help-title">使用帮助</h1>
+      <ol>
+        <li>{% if local_auth %}创建校园版账户并登录。{% else %}使用 jAccount 登录。{% endif %}在设置中选择研究预设，调整关键词、来源和时间窗，然后保存。</li>
+        <li>点击「开始检索」生成日报。「运行历史」可查看以往的检索和日报。定时检索默认开启，可在设置中调整时间。</li>
+        <li>在「检索配置优化工作台」描述想改善的检索。查看对照结果和配置差异，确认后应用。通过「检索配置版本」可恢复历史版本。</li>
+        <li>在设置中生成并复制日报分享链接。访问者可阅读这份邀请所覆盖的日报历史。</li>
+      </ol>
+      <nav class="auth-switch" aria-label="快速入口">
+        <a href="/">返回首页</a> · <a href="/share">使用邀请码查看日报</a>
+        {% if example_enabled %} · <a href="/share/example">浏览示例日报历史</a>{% endif %}
+      </nav>
+    </section>
+  </main>
+</body>
+</html>

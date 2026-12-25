@@ -1,7 +1,8 @@
-import {t} from './workbench-copy.js?v=9';
-import {categories, element, evidenceCategory, refreshRecordLabels, renderEvidence, renderPlan, renderReview, renderTrialDiagnostics} from './workbench-render.js?v=12';
+import {t} from './workbench-copy.js?v=13';
+import {categories, element, evidenceCategory, refreshRecordLabels, renderEvidence, renderPlan, renderReview, renderTrialDiagnostics} from './workbench-render.js?v=16';
 
 const api = '/api/optimization';
+const conversationStorageKey = 'neurodaily.workbench.conversation';
 const workbench = document.getElementById('optimization-workbench');
 
 if (workbench) setupWorkbench(workbench);
@@ -24,6 +25,10 @@ function setupWorkbench(root) {
       'rollback', 'review', 'findings', 'profile', 'new'].map(get);
   let state = null;
   let selected = '';
+  try {
+    const remembered = sessionStorage.getItem(conversationStorageKey);
+    if (/^[a-f0-9]{32}$/.test(remembered || '')) selected = remembered;
+  } catch { /* The workbench still runs when browser storage is disabled. */ }
   let selectedHistory = '';
   let category = 'all';
   let timer;
@@ -48,7 +53,20 @@ function setupWorkbench(root) {
   let handoff = null;
   let handoffSequence = 0;
   let handoffKey = '';
+  const versionSelect = get('version');
+  const versionStatus = get('version-status');
+  const versionRestore = get('version-restore');
+  const versionMore = get('version-more');
+  const versionRetry = get('version-retry');
+  const versionPreview = get('version-preview');
+  // Keep unsent messages in this page only, never in shared browser storage.
+  const unsentMessages = new Map();
+  let versionRows = [];
+  let preferredVersion = '';
+  let revisionPreview = null;
+  let revisionSequence = 0;
 
+  const switchingConversation = () => Boolean(state && selected !== state.conversation_id);
   const needsLabel = (trial, phase) => trial.phase === phase && trial.blocked_on_labels === true && trial.unjudged_count > 0;
 
   for (const node of root.querySelectorAll('[data-opt-text]')) node.textContent = t(node.dataset.optText);
@@ -236,9 +254,15 @@ function setupWorkbench(root) {
     const restoreFocus = anchor && document.activeElement === anchor;
     const run = state?.run;
     const busy = ['queued', 'running', 'cancelling', 'applying', 'rolling_back'].includes(run?.status);
-    newChat.disabled = !state || action || Boolean(pendingConfigSync);
+    const switching = switchingConversation();
+    const blocked = action || switching;
+    versionRestore.disabled = blocked || Boolean(pendingConfigSync) || !revisionPreview;
+    newChat.disabled = !state || blocked || Boolean(pendingConfigSync);
     conversation.disabled = !state || action || Boolean(pendingConfigSync);
-    const cannotSend = !state || action || busy;
+    const cannotSend = !state || blocked || busy;
+    historyRuns.disabled = blocked;
+    review.inert = switching;
+    findings.inert = switching;
     text.disabled = cannotSend;
     send.disabled = cannotSend || run?.status === 'awaiting_labels';
     get('confirm-plan').disabled = send.disabled || !planned;
@@ -247,7 +271,9 @@ function setupWorkbench(root) {
       ['online_request_budget_exhausted', 'online_time_budget_exhausted'].includes(reason));
     resume.hidden = !budgetEnded && !['interrupted', 'cancelled'].includes(run?.status);
     get('reject').hidden = run?.status !== 'review';
-    get('reject').disabled = action;
+    get('reject').disabled = blocked;
+    get('review-reassess').hidden = run?.status !== 'review' || !run.can_reassess;
+    get('review-reassess').disabled = blocked;
     rollback.hidden = run?.status !== 'applied';
     const gate = run?.status === 'awaiting_labels' ? run.label_gate : null;
     get('label-gate').hidden = !gate;
@@ -255,8 +281,8 @@ function setupWorkbench(root) {
       get('label-count').textContent = t('labelGateCount', {phase: t(gate.phase), count: gate.needed_count});
       const labelsChanged = gate.labels_changed || run.labels_changed;
       get('label-pending').hidden = !labelsChanged;
-      get('reassess').disabled = action || !labelsChanged;
-      get('view-needed').disabled = action;
+      get('reassess').disabled = blocked || !run.can_reassess;
+      get('view-needed').disabled = blocked;
     }
     get('handoff').hidden = !handoff;
     if (handoff) {
@@ -269,12 +295,13 @@ function setupWorkbench(root) {
     }
     const round = run?.stage === 'propose' ? (run.round || 0) + 1 : run?.round || 1;
     const activeStage = run?.status === 'running' && run.stage && run.stage !== run.status ? t(run.stage) : '';
-    const nextStatus = run ? [run.status === 'queued' && run.evidence_retry_at ? t('evidenceQueued') : t(run.status, {round}), activeStage]
+    const nextStatus = switching ? t('loading') : run ? [run.status === 'queued' && run.evidence_retry_at ? t('evidenceQueued') : t(run.status, {round}), activeStage]
       .filter(Boolean).join(' · ') : t(state ? 'noRuns' : 'loading');
     if (status.textContent !== nextStatus) status.textContent = nextStatus;
     paintBudget();
     const conclusion = get('conclusion');
-    conclusion.textContent = run?.error || [run?.conclusion, ...(run?.blockers || []).map(reason => t(reason))]
+    conclusion.textContent = run?.error || (run?.configuration_changed ? t('configurationChanged') : '') ||
+      [run?.conclusion, ...(run?.blockers || []).map(reason => t(reason))]
       .filter(Boolean).join(' ');
     conclusion.hidden = !conclusion.textContent;
     profile.textContent = state?.profile ? t('profile', {profile: state.profile}) : '';
@@ -318,16 +345,19 @@ function setupWorkbench(root) {
     }
     const modelSummary = modelSummaries.get(run?.id);
     const reviewKey = JSON.stringify([run?.id, run?.status, run?.candidates, run?.draft_candidate, run?.baseline_metrics,
-      run?.labels_changed, run?.evidence_outdated, state?.labels, modelSummary]);
+      run?.labels_changed, run?.evidence_outdated, run?.configuration_changed, state?.labels, modelSummary]);
     if (lastReview !== reviewKey) {
       lastReview = reviewKey;
-      const open = new Set(Array.from(review.querySelectorAll('details[open]'), reviewDisclosureKey));
+      const disclosures = new Map(Array.from(review.querySelectorAll('details'), node => [reviewDisclosureKey(node), node.open]));
       const content = renderReview(run, accept, mark, labelsByIdentifier(state?.labels), modelSummary);
-      for (const node of content.querySelectorAll('details')) node.open = open.has(reviewDisclosureKey(node));
+      for (const node of content.querySelectorAll('details')) {
+        const key = reviewDisclosureKey(node);
+        if (key && disclosures.has(key)) node.open = disclosures.get(key);
+      }
       review.replaceChildren(content);
     }
     for (const button of [cancel, resume, rollback, ...review.querySelectorAll('[data-action="accept"]')]) {
-      button.disabled = action;
+      button.disabled = blocked;
     }
     if (before) {
       const updated = labelAnchor();
@@ -377,16 +407,31 @@ function setupWorkbench(root) {
 
   async function useSnapshot(snapshot) {
     clearConnectionFailure();
+    const versionChanged = state?.config_revision !== snapshot.config_revision || !state;
+    const conversationChanged = state?.conversation_id !== snapshot.conversation_id;
+    if (state && conversationChanged) {
+      clearPlan();
+      if (text.value) unsentMessages.set(state.conversation_id, text.value);
+      else unsentMessages.delete(state.conversation_id);
+      text.value = unsentMessages.get(snapshot.conversation_id) || '';
+      unsentMessages.delete(snapshot.conversation_id);
+    }
+    if (state && state.profile !== snapshot.profile) pendingConfigSync = '';
     state = snapshot;
-    selected = state.conversation_id || selected;
+    selected = state.conversation_id || '';
+    if (conversationChanged && selected) {
+      try { sessionStorage.setItem(conversationStorageKey, selected); } catch { /* Storage is optional. */ }
+    }
     if (pendingConfigSync === state.run?.id && !['applying', 'rolling_back'].includes(state.run.status)) {
       pendingConfigSync = '';
       if (['applied', 'rolled_back'].includes(state.run.status)) {
-        if (window.parent !== window) window.parent.postMessage({type:'nd-agent-config-changed'}, location.origin);
-        await syncSettings();
+        await syncAppliedConfig();
       }
     }
     paint();
+    // Version history is independent of job status. A slow history read must
+    // not suspend progress polling or keep the composer disabled.
+    if (versionChanged) loadVersions();
   }
 
   async function refresh(force = false) {
@@ -415,7 +460,10 @@ function setupWorkbench(root) {
       selectedHistory = '';
       if (selected) {
         try { snapshot = await request('?conversation_id=' + encodeURIComponent(selected)); }
-        catch (problem) { if (problem.status !== 404) throw problem; }
+        catch (problem) {
+          if (snapshotSequence !== sequence) return;
+          if (problem.status !== 404) throw problem;
+        }
       }
       if (!snapshot) snapshot = await request('');
     }
@@ -435,9 +483,15 @@ function setupWorkbench(root) {
       return;
     }
     loading = true;
+    const selection = selected;
     try {
       await refresh(force === true);
     } catch (err) {
+      if (selection !== selected) return;
+      if (switchingConversation()) {
+        selected = state.conversation_id;
+        paint();
+      }
       connectionFailed = true;
       if (!state) status.textContent = t('loadFailed');
       showError(err.message);
@@ -449,7 +503,7 @@ function setupWorkbench(root) {
   }
 
   async function mutate(path, payload, onSuccess, onFailure) {
-    if (action) return false;
+    if (action || switchingConversation()) return false;
     action = true;
     clearTimeout(timer);
     ++snapshotSequence;
@@ -484,11 +538,135 @@ function setupWorkbench(root) {
       showError(t('refreshNeeded'));
     }
   };
-  const accept = (candidate_id) => {
-    if (mayApply(true)) mutate(runPath('accept'), {candidate_id}, () => { pendingConfigSync = state.run.id; });
+  async function syncAppliedConfig() {
+    clearPlan();
+    if (window.parent !== window) window.parent.postMessage({type:'nd-agent-config-changed'}, location.origin);
+    await syncSettings();
+  }
+  const accept = (candidate_id, draft) => {
+    if (!action && !switchingConversation() && mayApply(true) && (!draft || confirm(t('applyDraftConfirm')))) {
+      preferredVersion = '';
+      mutate(runPath(draft ? 'apply-draft' : 'accept'), {candidate_id}, () => { pendingConfigSync = state.run.id; });
+    }
   };
+
+  async function revisionRequest(path = '', options = {}) {
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), options.method === 'POST' ? 30000 : 10000);
+    try {
+      const response = await fetch('/api/config/revisions' + path, {
+        cache: 'no-store', ...options, signal: controller.signal,
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(typeof result.error === 'string' ? result.error : t('versionError'));
+      return {result, etag: response.headers.get('ETag')};
+    } catch (error) {
+      if (controller.signal.aborted) throw new Error(t('workbenchTimeout'));
+      throw error;
+    } finally {
+      clearTimeout(deadline);
+    }
+  }
+
+  function versionReadFailed(retryRead) {
+    versionStatus.textContent = t('versionError');
+    versionRetry.hidden = false;
+    versionRetry.onclick = retryRead;
+  }
+
+  async function previewVersion() {
+    const sequence = ++revisionSequence;
+    revisionPreview = null;
+    versionRetry.hidden = true;
+    versionRestore.disabled = true;
+    versionPreview.hidden = true;
+    versionStatus.textContent = '';
+    const id = versionSelect.value;
+    if (!id) return;
+    try {
+      const {result, etag} = await revisionRequest('/' + encodeURIComponent(id));
+      if (sequence !== revisionSequence) return;
+      const active = result.revision === result.current_revision;
+      get('version-diff').textContent = result.diff || t('noVersionDiff');
+      versionPreview.hidden = false;
+      versionStatus.textContent = [active ? t('activeVersion') : result.revision,
+        result.origin === 'optimization_draft' ? t('draftRevision') : ''].filter(Boolean).join(' · ');
+      if (!active && etag) revisionPreview = {id, etag};
+      versionRestore.disabled = action || switchingConversation() || Boolean(pendingConfigSync) || !revisionPreview;
+    } catch {
+      if (sequence === revisionSequence) versionReadFailed(previewVersion);
+    }
+  }
+
+  async function loadVersions(older = false) {
+    const sequence = ++revisionSequence;
+    const selection = preferredVersion || (older ? versionSelect.value : '');
+    const previousOption = Array.from(versionSelect.options).find(option => option.value === selection);
+    revisionPreview = null;
+    versionRetry.hidden = true;
+    versionPreview.hidden = true;
+    versionStatus.textContent = '';
+    versionSelect.disabled = true;
+    versionRestore.disabled = true;
+    versionMore.disabled = true;
+    try {
+      const before = older && versionRows.length ? '?before=' + versionRows.at(-1).id : '';
+      const {result} = await revisionRequest(before);
+      if (sequence !== revisionSequence) return;
+      versionRows = [...(before ? versionRows : []), ...result.revisions];
+      const active = versionRows.find(row => row.revision === result.current_revision);
+      versionSelect.replaceChildren(...versionRows.map(row => new Option([
+        row.id === active?.id ? t('activeVersion') : '', row.profile,
+        new Date(row.created_at).toLocaleString(document.documentElement.lang), row.revision.slice(0, 12),
+      ].filter(Boolean).join(' · '), row.id)));
+      if (previousOption && !versionRows.some(row => String(row.id) === selection)) {
+        versionSelect.add(previousOption);
+      }
+      if (selection && Array.from(versionSelect.options).some(option => option.value === selection)) {
+        versionSelect.value = selection;
+      } else if (active) versionSelect.value = active.id;
+      versionMore.hidden = result.revisions.length < 50;
+      versionMore.disabled = false;
+      versionSelect.disabled = !versionRows.length;
+      previewVersion();
+    } catch {
+      if (sequence !== revisionSequence) return;
+      versionSelect.disabled = !older || !versionRows.length;
+      versionMore.disabled = !older;
+      if (!older) versionMore.hidden = true;
+      versionReadFailed(() => loadVersions(older));
+    }
+  }
+
+  async function restoreVersion() {
+    const target = revisionPreview;
+    if (!target || action || switchingConversation() || pendingConfigSync || !mayApply(true) || !confirm(t('restoreVersionConfirm'))) return;
+    preferredVersion = '';
+    action = true;
+    clearTimeout(timer);
+    ++snapshotSequence;
+    paint();
+    try {
+      await revisionRequest('/' + encodeURIComponent(target.id) + '/restore', {method: 'POST',
+        headers: {'If-Match': target.etag, 'Content-Type': 'application/json'}});
+      selected = '';
+      selectedHistory = '';
+      await syncAppliedConfig();
+      showError();
+      await refresh(true);
+      versionStatus.textContent = t('versionRestored');
+    } catch (problem) {
+      showError(problem.message || t('versionError'));
+      preferredVersion ||= target.id;
+      await loadVersions();
+    } finally {
+      action = false;
+      paint();
+      schedule();
+    }
+  }
   const mark = async (ids, relevant, date, button) => {
-    if (action) return false;
+    if (action || switchingConversation()) return false;
     const section = button.closest('[data-review-section]')?.dataset.reviewSection;
     const recordKey = button.parentElement.dataset.recordIds;
     labelAnchor = () => {
@@ -602,6 +780,7 @@ function setupWorkbench(root) {
   conversation.addEventListener('change', () => {
     clearPlan();
     selected = conversation.value;
+    paint();
     poll(true);
   });
   historyRuns.addEventListener('change', () => {
@@ -619,19 +798,28 @@ function setupWorkbench(root) {
     (node?.querySelector('[data-direction="needed"]:not([hidden]):not([disabled])')
       || node?.querySelector('.optimization-records button, summary'))?.focus();
   });
-  get('reassess').addEventListener('click', () => mutate(runPath('reassess'), {}, () => {
+  const reassess = () => mutate(runPath('reassess'), {}, () => {
     for (const key of trialPages.keys()) if (key.endsWith(':needed')) trialPages.delete(key);
     lastEvidence = '';
-  }));
+  });
+  get('reassess').addEventListener('click', reassess);
+  get('review-reassess').addEventListener('click', reassess);
   retry.addEventListener('click', () => {
     if (!state) status.textContent = t('loading');
     poll(true);
   });
+  versionSelect.addEventListener('change', () => {
+    preferredVersion = versionSelect.value;
+    previewVersion();
+  });
+  versionMore.addEventListener('click', () => loadVersions(true));
+  versionRestore.addEventListener('click', restoreVersion);
   cancel.addEventListener('click', () => mutate(runPath('cancel'), {}));
   resume.addEventListener('click', () => mutate(runPath('resume'), {}));
   get('reject').addEventListener('click', () => mutate(runPath('reject'), {}));
   rollback.addEventListener('click', () => {
-    if (mayApply(true) && confirm(t('rollbackConfirm'))) {
+    if (!action && !switchingConversation() && mayApply(true) && confirm(t('rollbackConfirm'))) {
+      preferredVersion = '';
       mutate(runPath('rollback'), {}, () => { pendingConfigSync = state.run.id; });
     }
   });

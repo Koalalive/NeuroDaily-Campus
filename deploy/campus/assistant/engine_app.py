@@ -80,9 +80,10 @@ _SOURCE_ALIASES = {
     "fda": r"FDA", "kind:policy": r"政策", "kind:news": r"新闻(?:源)?|资讯(?:源)?",
     "kind:funding": r"产业(?:动态|融资)?|融资", "kind:paper": r"论文|文献",
 }
-_EXCLUDED_SOURCES = re.compile(
-    r"(?:不要|不想要|不需要|无需|不用|别|不(?:启用|订阅|检索|查)|排除|关闭|禁用|停用|去掉|移除|exclude\s+|without\s+)"
-    r"\s*(?:自动)?(?:启用|添加|订阅|检索|搜索|跟踪|包含|查)?\s*"
+_SOURCE_INSTRUCTION = re.compile(
+    r"(?:(?P<exclude>不要|不想要|不需要|无需|不用|别|请勿|不(?:启用|订阅|检索|查)|排除|关闭|禁用|停用|去掉|移除|"
+    r"exclude\s+|without\s+|do\s+not\s+)\s*(?:自动|重新)?(?:启用|恢复|添加|订阅|检索|搜索|跟踪|包含|查|enable|include)?"
+    r"|(?:重新)?(?:恢复|启用|开启|加回|重新加入)|\b(?:restore|re-?enable|include)\s+)\s*"
     rf"(?P<sources>(?:{'|'.join(_SOURCE_ALIASES.values())})(?:\s*(?:、|和|及|与|/|,|，|\band\b)\s*"
     rf"(?:{'|'.join(_SOURCE_ALIASES.values())}))*)"
     r"(?=\s*(?:[，、,。；;！!？?）)\n]|$)|\s*(?:来源|订阅|数据|板块|也|等))",
@@ -98,15 +99,30 @@ _CUSTOM_SETTINGS = re.compile(
     r"\b(?:AND|OR|NOT|ONLY|exclude|without|within|hours?|days?|last|previous)\b|\b(?:TS|TI|AB|AU|SO|ISSN|PY)\s*=|#\d+",
     re.I,
 )
+_DEFAULT_WINDOW_REQUEST = re.compile(
+    r"(?:检索)?时间窗(?:口)?\s*(?:按(?:照)?|使用|沿用|保持|保留|采用)\s*(?:系统|平台|校园版)?的?默认"
+    r"(?:\s*36\s*(?:小时|h))?"
+    r"|(?:按(?:照)?|使用|沿用|保持|保留|采用)\s*(?:系统|平台|校园版)?的?默认"
+    r"(?:\s*36\s*(?:小时|h))?\s*(?:检索)?时间窗(?:口)?",
+    re.I,
+)
 
 
-def _excluded_sources(text):
-    sources = {_SOURCE_KEYS[int(match.lastgroup.removeprefix("source_"))]
-               for clause in _EXCLUDED_SOURCES.finditer(text) for match in _SOURCE_NAME.finditer(clause["sources"])}
+def _excluded_sources(*requests):
+    # Apply explicit changes in dialogue order. A broad request for complete
+    # coverage must not silently undo an earlier exclusion of a specific feed.
+    sources = set()
+    for text in requests:
+        for clause in _SOURCE_INSTRUCTION.finditer(text):
+            update = sources.add if clause["exclude"] else sources.discard
+            for match in _SOURCE_NAME.finditer(clause["sources"]):
+                update(_SOURCE_KEYS[int(match.lastgroup.removeprefix("source_"))])
     if "fda" in sources:
         sources.remove("fda")
         sources.update(("fda_drugs", "fda_devices"))
     return frozenset(sources)
+
+
 RULES = {
     "profile_rules.py": ("neurodaily-topic-profile/scripts/validate.py",
                          "70513f95fcaf48e2a16b41be48b38c2e305df84e5b9d58b70d4b78fd2621dfb3"),
@@ -153,10 +169,10 @@ def _profile_tools(topic_seed=False):
     )
     fields["policy_feeds"]["description"] = "政策和资讯 RSS 订阅地址。设在 config.policy_feeds，与 search 同级。"
     fields["windows"]["properties"] = {
-        **{key: {"type": "integer", "minimum": 1, "description": label + "的检索窗口，单位小时"}
+        **{key: {"type": "integer", "minimum": 1, "maximum": 8760, "description": label + "的检索窗口，单位小时"}
            for key, label in WINDOW_LABELS.items()},
-        "other_lookback_hours": {"type": "integer", "minimum": 1},
-        "other_lookback_days": {"type": "integer", "minimum": 1},
+        "other_lookback_hours": {"type": "integer", "minimum": 1, "maximum": 8760},
+        "other_lookback_days": {"type": "integer", "minimum": 1, "maximum": 365},
     }
     source_fields = SourceModel.model_json_schema()["properties"]
     source_fields["feed_kinds"]["description"] = "RSS 地址到条目分类的映射。政策订阅使用 policy，例如 {URL: policy}。"
@@ -695,19 +711,18 @@ async def _retry_generation(operation, session, generate):
 async def _reply(owner, session, text, *, generate=False):
     document, revision = read_draft(owner)
     history = list(session.messages)[-12:]
-    reference = session.proposal.document if generate and session.proposal is not None else document
+    reference = session.proposal.document if session.proposal is not None else document
     previous_requests = [row["content"] for row in history if row["role"] == "user"]
     full_request = _FULL_SOURCES.search(text) is not None
-    explicit_exclusions = _excluded_sources(text)
-    for earlier in previous_requests:
-        explicit_exclusions |= _excluded_sources(earlier)
+    explicit_exclusions = _excluded_sources(*previous_requests, text)
     fill_sections = generate and not _LIMITED_SOURCES.search(text) and (
         full_request or (not any(_LIMITED_SOURCES.search(earlier) for earlier in previous_requests)
                          and (reference is None or _SOURCE_REPAIR.search(text) is not None))
     )
     preserve = reference is not None and fill_sections and _SOURCE_REPAIR.search(text) is not None
     topic_seed = fill_sections and reference is None and not any(
-        _CUSTOM_SETTINGS.search(_EXCLUDED_SOURCES.sub("", request)) for request in [*previous_requests, text]
+        _CUSTOM_SETTINGS.search(_DEFAULT_WINDOW_REQUEST.sub("", _SOURCE_INSTRUCTION.sub("", request)))
+        for request in [*previous_requests, text]
     )
     instructions = _profile_instructions()
     if generate:
@@ -727,10 +742,9 @@ async def _reply(owner, session, text, *, generate=False):
                 "返回 profile、disciplines、global_keywords 和真实期刊刊名，程序随后组装完整 JSON 和检索条件。"
             )
     messages = [{"role": "system", "content": instructions}, *history]
-    if generate and session.proposal is not None:
-        messages.append({"role": "user", "content": "当前可下载的待审阅配置数据\n" + _encode(session.proposal.document).decode()})
-    elif document is not None:
-        messages.append({"role": "user", "content": "当前草案数据\n" + _encode(document).decode()})
+    if reference is not None:
+        label = "当前可下载的待审阅配置数据\n" if session.proposal is not None else "当前草案数据\n"
+        messages.append({"role": "user", "content": label + _encode(reference).decode()})
     user = {"role": "user", "content": text}
     messages.append(user)
     async def ask(context):
@@ -759,7 +773,7 @@ async def _reply(owner, session, text, *, generate=False):
         has_candidate = "candidate" in arguments
         missing_candidate = not has_candidate and (generate or last_call is not None)
         if not missing_candidate:
-            candidate = arguments.get("candidate", document)
+            candidate = arguments.get("candidate", reference)
             if topic_seed and isinstance(candidate, dict):
                 # The topic tool does not own source, filter or schedule settings.
                 topic = candidate.get("config", candidate)
@@ -786,7 +800,7 @@ async def _reply(owner, session, text, *, generate=False):
                     summary += "\n" + "\n".join(f"· {warning}" for warning in findings["warnings"])
                 reply = {"content": summary}
                 break
-            if not has_candidate and document is None:
+            if not has_candidate and reference is None:
                 reply = {"content": "当前没有可核查的草案。"}
                 break
             last_call = {"role": "assistant", "content": reply.get("content"), "tool_calls": [call]}
@@ -907,8 +921,8 @@ async def current_session(request: Request, response: Response):
         _resume_generation(owner, session)
     data = {"session": {"id": session.id} if session else None,
             "messages": [{"role": row["role"], "text": row["content"]} for row in session.messages] if session else []}
-    if session and session.generation and session.generation.result is None:
-        data["generation"] = _generation_status(session)
+    if session and (generation := _generation_status(session)) and generation["state"] != "ready":
+        data["generation"] = generation
     return data
 
 

@@ -24,8 +24,8 @@ from .file_lock import file_lock
 from .optimization_evidence import (CAPTURE_VERSION, LABEL_REASONS, capture_evidence, evaluate_candidate,
                                     evidence_plan, public_evidence, reassess_candidate, reviewable_sources, verify_candidate)
 from .optimization_store import Conflict, LabelsChanged, Store
-from .profile_exchange import export_profile, _url
-from .schema import validate
+from .profile_exchange import MAX_BYTES, export_profile, import_profile, _url
+from .schema import DisciplineModel, validate
 from .sources import registry_for
 from .sources.http import source_request_budget
 
@@ -44,8 +44,9 @@ _PUBLIC_RUN = ("id", "status", "stage", "round", "rounds", "evidence", "attribut
                "created_at", "trial_count", "checks", "stop_reason", "budget", "window", "blockers", "label_gate",
                "model_max_tokens", "use_report_feedback", "evidence_retry_at")
 _DEVELOPMENT_REASSESSMENT_FAILED = "development_reassessment_failed"
-_DRAFT_CONCLUSION = "已生成一份待审阅的新配置，可下载并继续验证。"
+_DRAFT_CONCLUSION = "已生成一份待审阅的新配置，可确认应用、下载或继续验证。"
 _SOURCE_BLOCKERS = {"changed_source_unavailable", "changed_source_missing_from_frozen_capture", "native_trial_incomplete"}
+_NATIVE_QUERY_SOURCES = {"trials", "google_news_zh", "gdelt", "europe_pmc", "openalex", "nih_brain", "conferences"}
 _REFINE_REQUEST = re.compile(
     r"上一(?:份|版|轮)(?:的)?(?:草案|方案|候选|配置)|(?:这份|这版|刚才的)(?:草案|方案|候选|配置)|"
     r"(?:基于|沿用|保留)上一版|\b(?:previous|last|this)\s+(?:draft|proposal|candidate)\b", re.I,
@@ -61,8 +62,8 @@ Use JSON Merge Patch. Allowed roots: search, global_keywords, disciplines, sourc
 For any source, change only enabled, query, filter_keywords, or max_results (1–100).
 For source-specific changes use only sources in available_sources. Arrays replace their entire previous value.
 Prefer a targeted edit to one reviewable source when a global rewrite would also change unavailable sources.
-Native source query is supported by trials, google_news_zh, gdelt, europe_pmc, openalex, nih_brain and conferences.
-PubMed uses the shared paper query. Its result limit is a source-specific setting.
+Use sources.<name>.query only for providers listed in native_query_sources.
+arXiv, bioRxiv and PubMed use the shared paper query in search.query. Their result limits are source-specific settings.
 Keep the user's scope. A temporarily unavailable source should stay configured as before.
 Supply at least one distinct, testable edit. Limited evidence warrants a conservative hypothesis, never a claimed gain.
 Example JSON: {"candidates":[{"title":"Expand title terms","description":"Tests an additional title term from a verified source.","patch":{"search":{"query":"TI=attention OR TI=memory"}}}]}.
@@ -158,10 +159,40 @@ def _candidate_config(base: Config, patch: dict) -> Config:
 
 def _draft_record(base, candidate, idea, round_number):
     version = candidate.version()
+    title = str(idea.get("title", ""))[:160].encode("utf-8", errors="replace").decode("utf-8")
+    description = str(idea.get("description", ""))[:2000].encode("utf-8", errors="replace").decode("utf-8")
     return {"id": version[:20], "version": version, "patch": idea["patch"], "round": round_number,
-            "title": str(idea.get("title", ""))[:160] or "检索优化草案",
-            "description": str(idea.get("description", ""))[:2000],
+            "title": title or "检索优化草案", "description": description,
             "diff": _diff(export_profile(base)["config"], export_profile(candidate)["config"])}
+
+
+def _portable_candidate(base, candidate):
+    document = export_profile(candidate)
+    for name, source in document["config"].get("sources", {}).items():
+        if "enabled" in source and type(source["enabled"]) is not bool:
+            raise ValueError(f"sources.{name}.enabled 必须是布尔值。")
+    try:
+        encoded = json.dumps(document, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (ValueError, TypeError) as exc:
+        raise ValueError("草案必须是有效的 UTF-8 JSON 配置。") from exc
+    if len(encoded) > MAX_BYTES:
+        raise ValueError("草案超过配置文件的 256 KB 导入上限。")
+    imported, _ = import_profile(json.loads(encoded), base)
+    require_discovery_source(imported)
+    return document, imported
+
+
+def _validate_discipline_edits(patch):
+    for row in patch.get("disciplines", []):
+        if set(row) - DisciplineModel.model_fields.keys():
+            raise ValueError("学科配置包含不支持的字段。")
+        if "enabled" in row and type(row["enabled"]) is not bool:
+            raise ValueError("学科 enabled 字段必须是布尔值。")
+
+
+def _unsupported_source_queries(patch: dict) -> list[str]:
+    return sorted(name for name, options in patch.get("sources", {}).items()
+                  if "query" in options and name not in _NATIVE_QUERY_SOURCES)
 
 
 def _merge_delta(before, after):
@@ -174,7 +205,7 @@ def _merge_delta(before, after):
                if key not in before or value != before[key]}}
 
 
-def _unverified_draft(run):
+def _unverified_draft(run, check_document=_portable_candidate):
     if run.get("candidates") or run["status"] not in {"completed", "awaiting_labels", "interrupted"}:
         return None
     attempts = {row["id"]: row for field in ("drafts", "trials", "verified") for row in run.get(field, [])
@@ -184,14 +215,20 @@ def _unverified_draft(run):
         candidates = [row for row in attempts.values() if _blocked_on_labels(row)]
     else:
         candidates = []
-    if candidates or attempts:
-        return min(candidates or attempts.values(), key=lambda row: (
+    base = Config.from_dict(run["base"])
+    for row in sorted(candidates or attempts.values(), key=lambda row: (
             bool(_SOURCE_BLOCKERS.intersection(row.get("reasons", []))), not bool(row.get("metrics")),
-            -row.get("round", 0)))
+            -row.get("round", 0))):
+        try:
+            candidate = _candidate_config(base, row["patch"])
+            _validate_discipline_edits(row["patch"])
+            check_document(base, candidate)
+        except (TypeError, ValueError):
+            continue
+        return row
 
     # If the model never produced a valid proposal, offer a reversible ordering
     # variant. It changes the resulting report without changing retrieval scope.
-    base = Config.from_dict(run["base"])
     try:
         reference = _candidate_config(base, run["refinement"]["patch"]) if run.get("refinement") else base
         latest = reference.search.get("sort") == "relevance"
@@ -199,13 +236,18 @@ def _unverified_draft(run):
                 "title": "优先查看最新发布" if latest else "优先查看相关性更高的论文",
                 "description": "备用草案按论文发布时间排序。" if latest else "备用草案按命中的检索规则优先排列论文。"}
         candidate = _candidate_config(reference, idea["patch"])
+        check_document(base, candidate)
     except ValueError:
         return None
     if reference is not base:
         idea["patch"] = _merge_delta(base.to_dict(), candidate.to_dict())
         if not idea["patch"]:
-            return _unverified_draft({**run, "refinement": None})
+            return _unverified_draft({**run, "refinement": None}, check_document)
     return _draft_record(base, candidate, idea, run.get("round", 0))
+
+
+def _applied_candidate(run):
+    return run.get("applied_draft") or next(row for row in run["choices"] if row["id"] == run["applied_candidate"])
 
 
 def _refinement_for(previous, base, text):
@@ -216,7 +258,7 @@ def _refinement_for(previous, base, text):
         return None
     options = previous.get("choices") if previous["status"] == "review" else None
     draft = options[0] if options else _unverified_draft(previous)
-    if not draft:
+    if not draft or _unsupported_source_queries(draft["patch"]):
         return None
     return {"run_id": previous["id"], "candidate_id": draft["id"],
             "title": draft.get("title") or "上一份草案", "patch": draft["patch"]}
@@ -353,8 +395,10 @@ def _propose(run, evidence, context, base):
     feedback = run.get("report_feedback", []) if run.get("use_report_feedback", True) else []
     preferences = Counter((row["source"], "starred" if row["relevant"] else "irrelevant")
                           for row in feedback if row.get("source"))
+    available_sources = reviewable_sources(evidence)
     prompt = {"configuration": configuration,
-              "available_sources": reviewable_sources(evidence),
+              "available_sources": available_sources,
+              "native_query_sources": sorted(_NATIVE_QUERY_SOURCES.intersection(available_sources)),
               "source_evidence": source_evidence, "prior_trials": previous, "conversation": context,
               "prior_conversation_trials": run.get("prior_conversation_trials", []),
               "recent_formal_runs": formal_runs,
@@ -421,6 +465,11 @@ class Optimizer:
     def effective_config(self, config, *, origin):
         return config
 
+    def _validated_document(self, base, candidate):
+        document, imported = _portable_candidate(base, candidate)
+        self.effective_config(imported, origin="optimization")
+        return document
+
     def scope_for(self, profile):
         return hashlib.sha256(json.dumps([self._file_id, profile]).encode()).hexdigest()
 
@@ -450,7 +499,7 @@ class Optimizer:
 
     def plan(self, text, *, conversation_id=None, rounds=4, allow_tradeoffs=False, max_sources=10,
              focus_sources=(), online_requests=DEFAULT_ONLINE_REQUESTS, online_seconds=DEFAULT_ONLINE_SECONDS,
-             model_max_tokens=None, use_report_feedback=False,
+             model_max_tokens=None, use_report_feedback=True,
              expected_base_version=None, expected_plan_fingerprint=None, history_run_id=None, source=None, record=None):
         scope, base = self.current()
         priorities, feedback, handoff = self._priorities(scope, base, text, focus_sources, history_run_id,
@@ -494,7 +543,7 @@ class Optimizer:
 
     def launch(self, text, *, conversation_id=None, rounds=4, allow_tradeoffs=False,
                max_sources=10, focus_sources=(), online_requests=DEFAULT_ONLINE_REQUESTS,
-               online_seconds=DEFAULT_ONLINE_SECONDS, model_max_tokens=None, use_report_feedback=False, expected_base_version=None,
+               online_seconds=DEFAULT_ONLINE_SECONDS, model_max_tokens=None, use_report_feedback=True, expected_base_version=None,
                expected_plan_fingerprint=None, history_run_id=None, source=None, record=None):
         scope, base = self.current()
         revision = base.version()
@@ -533,18 +582,26 @@ class Optimizer:
             return None
         return {key: run[key] for key in _PUBLIC_RUN if key in run}
 
-    def public_review(self, scope, run, labels=None):
+    def public_review(self, scope, run, labels=None, *, current=None):
         review = self.public_run(run)
+        if (review and current is not None and run.get("base_version")
+                and review["status"] in {"review", "awaiting_labels", "completed"}):
+            review["configuration_changed"] = current.version() != run["base_version"]
         if review is not None and review["status"] in {"review", "awaiting_labels"}:
             labels = self.store.labels(scope, legacy="use_report_feedback" not in run) if labels is None else labels
             review["labels_changed"] = labels != run["labels"]
             review["evidence_outdated"] = run.get("snapshot", {}).get("version") != CAPTURE_VERSION
+            review["can_reassess"] = (review["labels_changed"] and not review["evidence_outdated"]
+                                      and not review.get("configuration_changed")
+                                      and (review["status"] == "awaiting_labels" or self._has_review_observations(run)))
             if review.get("label_gate"):
                 review["label_gate"] = {**review["label_gate"], "labels_changed": review["labels_changed"]}
-        if review and (draft := _unverified_draft(run)):
+        if review and (draft := _unverified_draft(run, self._validated_document) or run.get("applied_draft")):
             review_state = ("draft_not_improved" if draft.get("eligible") and review["status"] == "completed"
                             else "draft_pending")
             review["draft_candidate"] = {**_public_candidate(draft), "review_state": review_state}
+            if unsupported := _unsupported_source_queries(draft["patch"]):
+                review["draft_candidate"]["unsupported_query_sources"] = unsupported
             if review["status"] == "completed":
                 review.update(conclusion=_DRAFT_CONCLUSION, blockers=[reason for reason in review.get("blockers", [])
                               if reason in EVIDENCE_BUDGET_REASONS])
@@ -553,30 +610,34 @@ class Optimizer:
     def export_candidate(self, run_id, candidate_id):
         scope, _ = self.current()
         run = self.store.get(scope, run_id)
-        draft = _unverified_draft(run)
+        draft = _unverified_draft(run, self._validated_document) or run.get("applied_draft")
         options = [*run.get("choices", []), *([draft] if draft else [])]
         proposal = next((row for row in options if row["id"] == candidate_id), None)
         if proposal is None:
             raise LookupError("Configuration proposal not found")
         base = Config.from_dict(run["base"])
-        return export_profile(_candidate_config(base, proposal["patch"]))
+        candidate = _candidate_config(base, proposal["patch"])
+        _validate_discipline_edits(proposal["patch"])
+        return self._validated_document(base, candidate)
 
-    def _status(self, scope, profile, conversation):
+    def _status(self, scope, base, conversation):
         revision, run, budgets = self.store.summary(scope, conversation)
-        visible_history = history.optimization_revision(profile)
-        identity = json.dumps([scope, revision, visible_history], ensure_ascii=False)
+        config_revision = revision_for(base)
+        visible_history = history.optimization_revision(base.profile)
+        identity = json.dumps([scope, revision, visible_history, base.version()], ensure_ascii=False)
         return {"revision": hashlib.sha256(identity.encode()).hexdigest()[:24], "enabled": True,
-                "profile": profile, "conversation_id": conversation, "run": run, "budget_usage": budgets}
+                "profile": base.profile, "config_revision": config_revision,
+                "conversation_id": conversation, "run": run, "budget_usage": budgets}
 
     def status(self, conversation_id=None):
         scope, base = self.current()
         conversation = self.store.conversation(scope, base.profile, conversation_id)
-        return self._status(scope, base.profile, conversation)
+        return self._status(scope, base, conversation)
 
     def state(self, conversation_id=None, history_run_id=None):
         scope, base = self.current()
         conversation = self.store.conversation(scope, base.profile, conversation_id)
-        status = self._status(scope, base.profile, conversation)
+        status = self._status(scope, base, conversation)
         run = self.store.get(scope, conversation_id=conversation)
         attributions, evidence = (run or {}).get("attributions", []), (run or {}).get("evidence", [])
         if history_run_id is not None or not attributions or not evidence:
@@ -588,7 +649,7 @@ class Optimizer:
                         for row in history.list_runs(limit=20, profile=base.profile) if row.get("has_snapshot")]
         labels = self.store.labels(scope, legacy=run is not None and "use_report_feedback" not in run)
         return {**status, "conversations": self.store.conversations(scope),
-                "messages": self.store.messages(scope, conversation), "run": self.public_review(scope, run, labels),
+                "messages": self.store.messages(scope, conversation), "run": self.public_review(scope, run, labels, current=base),
                 "attributions": attributions, "evidence": evidence, "history_runs": history_runs,
                 "labels": labels, "trial_diagnostics": self._trial_diagnostics(run),
                 "report_feedback": run.get("report_feedback", []) if run and run.get("use_report_feedback") else []}
@@ -635,6 +696,10 @@ class Optimizer:
                 row = reassess_candidate(run["snapshot"], {**row, "reasons": reasons}, labels=run["labels"])
             rescored.append(row)
         return rescored
+
+    @staticmethod
+    def _has_review_observations(run):
+        return any(row.get("_observation") for row in run.get("verified", []))
 
     def _online(self, scope, run, phase, stop, operation, *, observe_budget=None):
         run_id = run["id"]
@@ -734,17 +799,21 @@ class Optimizer:
         if run.get("reassess_phase"):
             if (self.load_config().version() != run["base_version"]
                     or run.get("snapshot", {}).get("version") != CAPTURE_VERSION):
-                self._update(scope, run, {"status": "awaiting_labels", "reassess_phase": None,
+                restored = {"status": "review", "stage": "review"} if run.get("choices") else {"status": "awaiting_labels"}
+                self._update(scope, run, {**restored, "reassess_phase": None, "reassess_labels": None,
                                           "error": "配置或评估方式已变化，请重新试跑。"})
                 return
             field = "trials" if run["reassess_phase"] == "development" else "verified"
-            rescored = self._reassess_trials(run, field)
-            updates = {field: rescored, "reassess_phase": None, "baseline_metrics": rescored[-1]["baseline_metrics"]}
+            labels = run.get("reassess_labels", run["labels"])
+            assessment = {**run, "labels": labels}
+            rescored = self._reassess_trials(assessment, field)
+            updates = {field: rescored, "labels": labels, "reassess_phase": None, "reassess_labels": None,
+                       "baseline_metrics": rescored[-1]["baseline_metrics"]}
             if field == "verified":
                 # Judgments can be revised in either window while holdout is paused.
                 # Recheck existing finalists against the original development observations.
-                development = self._reassess_trials(run, "trials")
-                updates["trials"] = development
+                development = self._reassess_trials(assessment, "trials")
+                updates.update(trials=development, choices=[], candidates=[], conclusion="")
                 feasible = {row["id"] for row in development if pareto([row], allow_tradeoffs=run["allow_tradeoffs"])}
                 for row in rescored:
                     if row["id"] not in feasible:
@@ -790,11 +859,15 @@ class Optimizer:
                 try:
                     patch = idea["patch"]
                     candidate = _candidate_config(reference, patch)
+                    _validate_discipline_edits(patch)
                     if reference is not base:
                         idea = {**idea, "patch": _merge_delta(base.to_dict(), candidate.to_dict())}
+                    if _unsupported_source_queries(idea["patch"]):
+                        continue
+                    self._validated_document(base, candidate)
+                    version = candidate.version()
                 except (KeyError, TypeError, ValueError):
                     continue
-                version = candidate.version()
                 if version in unchanged or version in seen:
                     continue
                 seen.add(version)
@@ -868,8 +941,8 @@ class Optimizer:
             else:
                 reasons = list(dict.fromkeys(reason for trial in run["trials"] + run["verified"]
                                              for reason in trial.get("reasons", [])))[:5]
-                conclusion = (_DRAFT_CONCLUSION if _unverified_draft({**run, "status": "completed"})
-                              else "当前设置无法构成可导入的草案。请检查检索来源后再试。")
+                draft = _unverified_draft({**run, "status": "completed"}, self._validated_document)
+                conclusion = (_DRAFT_CONCLUSION if draft else "当前设置无法构成可导入的草案。请检查配置后再试。")
                 self._update(scope, run, {"conclusion": conclusion, "blockers": reasons,
                                           "stage": "done", "status": "completed", "label_gate": None,
                                           "evidence_retry": None},
@@ -931,7 +1004,8 @@ class Optimizer:
                 if current["status"] == "running" and not stop.is_set():
                     self._update(scope, current, {"status": "interrupted"})
             except ConfigurationChanged as exc:
-                self._update(scope, run, {"status": "review" if run["status"] == "applying" else "applied",
+                fallback = "completed" if run.get("applied_draft") else "review"
+                self._update(scope, run, {"status": fallback if run["status"] == "applying" else "applied",
                                           "error": str(exc)})
             except Exception as exc:
                 LOG.warning("Search optimisation step failed (%s)", type(exc).__name__)
@@ -941,8 +1015,9 @@ class Optimizer:
                 if current["status"] == "running":
                     self._update(scope, current, {"status": "interrupted", "error": error[:300]})
                 elif current["status"] in {"applying", "rolling_back"}:
+                    fallback = "completed" if current.get("applied_draft") else "review"
                     self._update(scope, current, {
-                        "status": "review" if current["status"] == "applying" else "applied",
+                        "status": fallback if current["status"] == "applying" else "applied",
                         "error": "配置写入未完成，请刷新后重试。",
                     })
 
@@ -952,14 +1027,20 @@ class Optimizer:
         status = run["status"]
         if action == "cancel" and status in {"queued", "running", "interrupted", "awaiting_labels"}:
             return self._update(scope, run, {"status": "cancelled"}, expect={status})
-        if action == "reassess" and status == "awaiting_labels":
+        if action == "reassess" and status in {"awaiting_labels", "review"}:
             if current.version() != run["base_version"] or run["snapshot"].get("version") != CAPTURE_VERSION:
                 raise Conflict("配置或评估方式已变化，请重新试跑。")
             labels = self.store.labels(scope, legacy="use_report_feedback" not in run)
             if labels == run["labels"]:
                 raise Conflict("请先更新相关性标注，再重新评估。")
-            return self._update(scope, run, {"status": "queued", "error": "", "labels": labels,
-                                             "reassess_phase": run["label_gate"]["phase"]}, expected_labels=labels)
+            changes = {"status": "queued", "error": "", "reassess_labels": labels}
+            if status == "review":
+                if not self._has_review_observations(run):
+                    raise Conflict("这轮复核缺少可重算的试跑记录，请重新试跑。")
+                changes.update(stage="verify", reassess_phase="holdout")
+            else:
+                changes["reassess_phase"] = run["label_gate"]["phase"]
+            return self._update(scope, run, changes, expected_labels=labels)
         if action == "resume" and (status in {"interrupted", "cancelled"} or (
                 status == "completed" and EVIDENCE_BUDGET_REASONS.intersection(run.get("blockers", [])))):
             if self.store.pending(scope):
@@ -970,7 +1051,7 @@ class Optimizer:
             if status == "completed":
                 changes.update(stage="capture", round=0, trial_count=0, blockers=[],
                                trials=[], drafts=[], finalists=[], verified=[], candidates=[], choices=[],
-                               label_gate=None, conclusion="", stop_reason=None, holdout_cycle=1,
+                               label_gate=None, conclusion="", stop_reason=None, holdout_cycle=1, applied_draft=None,
                                evidence_epoch=run.get("evidence_epoch", 0) + 1, evidence_retry=None)
             elif run.get("evidence_retry"):
                 changes["evidence_retry"] = {**run["evidence_retry"], "attempts": 0, "stalled": 0}
@@ -983,13 +1064,28 @@ class Optimizer:
                 raise LookupError("Verified candidate not found")
             if current.version() != run["base_version"]:
                 raise Conflict("The configuration changed since the trial. Start a new comparison.")
+            proposed = _candidate_config(current, candidate["patch"])
+            _validate_discipline_edits(candidate["patch"])
+            self._validated_document(current, proposed)
             return self._update(scope, run, {"status": "applying", "applied_candidate": candidate_id},
                                 expect={status}, expected_labels=run["labels"])
+        if action == "apply-draft" and status == "completed":
+            draft = _unverified_draft(run, self._validated_document)
+            if draft is None or draft["id"] != candidate_id:
+                raise LookupError("Draft candidate not found")
+            if current.version() != run["base_version"]:
+                raise Conflict("配置已在试跑后改变。请从当前版本重新试跑。")
+            if _unsupported_source_queries(draft["patch"]):
+                raise Conflict("草案包含来源适配器不执行的独立检索式，请重新试跑。")
+            proposed = _candidate_config(Config.from_dict(run["base"]), draft["patch"])
+            self.effective_config(proposed, origin="optimization_draft")
+            return self._update(scope, run, {"status": "applying", "applied_candidate": candidate_id,
+                                             "applied_draft": draft}, expect={status})
         if action == "rollback" and status == "applied":
             if current.version() != run["applied_version"]:
                 # Campus runs from before effective versions were recorded can
                 # safely roll back only when their exact saved form still matches.
-                choice = next(row for row in run["choices"] if row["id"] == run["applied_candidate"])
+                choice = _applied_candidate(run)
                 proposed = _candidate_config(Config.from_dict(run["base"]), choice["patch"])
                 if (proposed.version() != run["applied_version"]
                         or self.effective_config(proposed, origin="optimization").version() != current.version()):
@@ -1005,10 +1101,11 @@ class Optimizer:
     def _commit(self, scope, run):
         base = Config.from_dict(run["base"])
         rolling_back = run["status"] == "rolling_back"
-        candidate = next(row for row in run["choices"] if row["id"] == run["applied_candidate"])
+        candidate = _applied_candidate(run)
         applied = _candidate_config(base, candidate["patch"])
         destination = base if rolling_back else applied
-        origin = "optimization_rollback" if rolling_back else "optimization"
+        draft = bool(run.get("applied_draft"))
+        origin = "optimization_rollback" if rolling_back else "optimization_draft" if draft else "optimization"
         current = self.load_config()
         saved_version = self.effective_config(destination, origin=origin).version()
         prior_version = run["applied_version"] if rolling_back else run["base_version"]
@@ -1017,9 +1114,8 @@ class Optimizer:
             "snapshot_id": candidate.get("snapshot_id"), "round": candidate.get("round"),
         }.items() if value is not None}
         if current.version() != saved_version:
-            if rolling_back:
-                self.save_config(destination, expected_version=prior_version,
-                                 origin="optimization_rollback", provenance=provenance)
+            if rolling_back or draft:
+                self.save_config(destination, expected_version=prior_version, origin=origin, provenance=provenance)
             else:
                 if run.get("snapshot", {}).get("version") != CAPTURE_VERSION:
                     raise ConfigurationChanged("评估方式已更新。请重新试跑，再应用方案。")
@@ -1032,7 +1128,7 @@ class Optimizer:
                                   "stage": "done", "applied_version": prior_version if rolling_back else saved_version,
                                   "error": ""},
                      expect={run["status"]}, message=("assistant", message))
-        if not rolling_back:
+        if not rolling_back and not draft:
             from threading import Event
             from .optimization_graph import invoke
 

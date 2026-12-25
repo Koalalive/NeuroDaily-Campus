@@ -94,7 +94,8 @@ async function restoreSession() {
         if (text.trim()) bubble('a', text);
       }
     }
-    if (active) followGeneration(active, true);
+    if (active?.state === 'running') followGeneration(active, true);
+    else if (active) showGenerationEnd(active);
   } catch (error) {
     $('mode').textContent = '会话状态未知';
     progress('读取会话失败：' + error.message);
@@ -232,7 +233,9 @@ async function followGeneration(job, started = false) {
         break;
       }
       if (state.state === 'cancelled' || state.state === 'failed') {
-        progress(state.error || '已取消 JSON 生成。');
+        generation = null;
+        await refresh();
+        showGenerationEnd(state);
         break;
       }
       const round = state.round ? ' · 自动修正第 ' + state.round + ' 轮' : '';
@@ -251,6 +254,11 @@ async function followGeneration(job, started = false) {
   }
   generation = null;
   chatControls();
+}
+
+function showGenerationEnd(state) {
+  progress(state.state === 'cancelled' ? '已取消 JSON 生成。' : state.error || '本轮生成未完成。');
+  if (!$('t').value) $('t').value = state.text;
 }
 
 $('generate-json').onclick = () => {
@@ -454,5 +462,4 @@ $('end').onclick = async () => {
   }
 };
 
-refresh();
-restoreSession();
+restoreSession().then(refresh);

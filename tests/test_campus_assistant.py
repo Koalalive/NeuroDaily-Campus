@@ -1,10 +1,13 @@
 import asyncio
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import re
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -35,6 +38,25 @@ SECOND = "local-" + "2" * 32
 
 
 class AssistantReviewTrialTests(unittest.TestCase):
+    def test_bundled_profile_validators_match_pins_and_accept_saved_examples(self):
+        # Test the packaged rules with fixture data only. Server validation
+        # continues to require the separate Linux sandbox.
+        with TemporaryDirectory() as directory:
+            draft = Path(directory) / "draft.json"
+            for relative, digest in assistant.RULES.values():
+                script = SOURCE.parent / "skills" / relative
+                self.assertEqual(hashlib.sha256(script.read_bytes()).hexdigest(), digest)
+                for case in load_cases():
+                    with self.subTest(script=script.name, topic=case["id"]):
+                        document = {"format": "neurodaily.profile", "version": 1, "config": case["reference"]}
+                        normalized = assistant._validate_for_campus(document)
+                        draft.write_text(json.dumps(normalized, ensure_ascii=False), encoding="utf-8")
+                        result = subprocess.run([sys.executable, "-IB", str(script), str(draft), "--json"],
+                                                capture_output=True, timeout=8)
+                        findings = json.loads(result.stdout)
+                        self.assertEqual(result.returncode, 0, findings["errors"])
+                        self.assertTrue(findings["ok"])
+
     def test_common_capture_replays_manual_and_daily_windows_separately(self):
         before = DEFAULT_CONFIG()
         before.sources = {name: {"enabled": name == "pubmed"} for name in before.sources}
@@ -226,6 +248,41 @@ class CampusAssistantTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(profile.sources["google_news_zh"]["enabled"])
         self.assertTrue(profile.sources["conferences"]["enabled"])
         self.assertIn("Journal of Neural Engineering", {journal.name for journal in profile.journals})
+
+    async def test_latest_source_instruction_wins_without_losing_other_exclusions(self):
+        response = self.model_tool("check_topic_profile", {"candidate": self.document()})
+        with (patch.object(assistant, "_model", return_value=response),
+              patch.object(assistant, "validate_profile", return_value={"errors": [], "warnings": []})):
+            for index, (text, expected) in enumerate((
+                ("脑机接口，生成五类来源，不要 GDELT 和临床试验。", False),
+                ("请补齐五类来源，重新启用临床试验。", True),
+                ("五类来源，之前恢复的临床试验现在不要了，关闭临床试验。", False),
+            )):
+                task = await self.client.post("/assistant/api/generation", json={"id": f"{index:036x}", "text": text})
+                self.assertEqual(task.status_code, 202)
+                job = await self.generation_result()
+                self.assertEqual(job["state"], "ready", job)
+                sources = assistant._sessions[OWNER].proposal.document["config"]["sources"]
+                self.assertFalse(sources["gdelt"]["enabled"])
+                self.assertEqual(sources["trials"]["enabled"], expected)
+
+    async def test_generation_repairs_a_missing_specialist_journal_before_download(self):
+        seed = {"profile": "materials", "disciplines": [{"name": "材料科学", "keywords": ["materials science"]}]}
+        corrected = {**seed, "journals": [{"name": "Nature Materials"}]}
+        replies = [self.model_tool("check_topic_profile", {"candidate": item}) for item in (seed, corrected)]
+        with (patch.object(assistant, "_model", new_callable=AsyncMock, side_effect=replies) as model,
+              patch.object(assistant, "validate_profile", return_value={"errors": [], "warnings": []})):
+            await self.client.post("/assistant/api/generation", json={"id": "d" * 36, "text": "生成材料科学的检索配置。"})
+            job = await self.generation_result()
+        self.assertEqual(job["state"], "ready", job)
+        self.assertEqual(model.await_count, 2)
+        self.assertIn("专业期刊", model.await_args.args[0][-1]["content"])
+        result = await self.client.get("/assistant/api/draft/proposal/export",
+                                       headers={"If-Match": '"' + job["proposal_id"] + '"'})
+        self.assertEqual(result.status_code, 200)
+        imported, _ = import_profile(result.json(), DEFAULT_CONFIG())
+        self.assertEqual([journal.name for journal in imported.journals], ["Nature Materials"])
+        self.assertFalse(imported.source_opts("nih_brain")["enabled"])
 
     async def test_long_generation_inputs_download_and_preserve_semantics(self):
         for index, case in enumerate(load_cases(), start=1):
@@ -475,6 +532,45 @@ class CampusAssistantTests(unittest.IsolatedAsyncioTestCase):
             job = await self.generation_result()
         self.assertEqual(job["state"], "cancelled")
         self.assertNotIn(OWNER, assistant._active)
+        assistant._sessions.clear()
+        restored = (await self.client.get("/assistant/api/session/current")).json()
+        self.assertEqual(restored["generation"], job)
+
+    async def test_discussion_uses_the_unapproved_proposal_as_context(self):
+        self.seed("Old saved draft")
+        session = await self.session()
+        reply = self.model_tool("check_topic_profile", {"candidate": self.document("Latest pending proposal")})
+        with (patch.object(assistant, "_model", new_callable=AsyncMock, return_value=reply) as model,
+              patch.object(assistant, "validate_profile", return_value={"errors": [], "warnings": []})):
+            response = await self.client.post("/assistant/api/generation", json={
+                "id": "4" * 36, "text": "Create a customized research profile",
+            })
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual((await self.generation_result())["state"], "ready")
+            model.return_value = {"content": "The pending configuration includes a title query."}
+            events = await self.send(session, "Explain the current proposal")
+        self.assertTrue(events[-1]["done"])
+        context = model.await_args.args[0]
+        self.assertIn('Latest pending proposal', context[-2]["content"])
+        self.assertNotIn('Old saved draft', context[-2]["content"])
+        self.assertEqual(assistant.read_draft(OWNER)[0]["config"]["profile"], "Old saved draft")
+
+    async def test_topic_generation_keeps_default_windows_without_custom_tool_arguments(self):
+        topic = self.document("失语康复")["config"]
+        seed = {field: topic[field] for field in ("profile", "disciplines", "global_keywords")}
+        seed["journals"] = [{"name": "Journal of Neural Engineering"}]
+        generation = {"id": "5" * 36, "text": "追踪卒中后语言康复和脑机接口，时间窗按系统默认。"}
+        reply = self.model_tool("check_topic_profile", {"candidate": seed})
+        with (patch.object(assistant, "_model", new_callable=AsyncMock, return_value=reply) as model,
+              patch.object(assistant, "validate_profile", return_value={"errors": [], "warnings": []})):
+            self.assertEqual((await self.client.post("/assistant/api/generation", json=generation)).status_code, 202)
+            job = await self.generation_result()
+        self.assertEqual(job["state"], "ready")
+        self.assertTrue(model.await_args.kwargs["topic_seed"])
+        exported = await self.client.get("/assistant/api/draft/proposal/export",
+                                         headers={"If-Match": '"' + job["proposal_id"] + '"'})
+        config, _ = import_profile(exported.json(), DEFAULT_CONFIG())
+        self.assertEqual(set(config.windows.values()), {36})
 
     async def test_only_one_draft_is_visible_and_end_keeps_it(self):
         expected = self.seed()
@@ -679,6 +775,8 @@ class CampusAssistantTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(fields["search"]["additionalProperties"])
             self.assertNotIn("policy_feeds", fields["search"]["properties"])
             self.assertIn("policy", fields["search"]["properties"]["rules"]["propertyNames"]["enum"])
+            for name, schema in fields["windows"]["properties"].items():
+                self.assertEqual(schema["maximum"], 365 if name.endswith("_days") else 8760)
 
     async def test_validated_proposal_survives_campus_model_unavailability_after_check(self):
         sid = await self.session()

@@ -42,7 +42,7 @@ def invoke(path, run_id, state, step, stop, *, decision=None):
         graph.add_conditional_edges(phase, next_stage, [*phases, "review", END])
     graph.add_node("review", review)
     graph.add_conditional_edges(START, next_stage, [*phases, "review", END])
-    graph.add_edge("review", END)
+    graph.add_conditional_edges("review", next_stage, [*phases, "review", END])
 
     with tracing_context(enabled=False), closing(sqlite3.connect(path, check_same_thread=False)) as connection:
         saver = SqliteSaver(connection, serde=JsonPlusSerializer(allowed_msgpack_modules=()))
@@ -52,6 +52,8 @@ def invoke(path, run_id, state, step, stop, *, decision=None):
         if decision is not None:
             if saved.next == ("review",):
                 workflow.invoke(Command(resume=decision), configuration)
+        elif saved.next == ("review",) and state()["status"] == "running":
+            workflow.invoke(Command(resume="reassess"), configuration)
         elif saved.next:
             workflow.invoke(None, configuration)
         else:

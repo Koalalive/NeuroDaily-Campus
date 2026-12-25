@@ -117,7 +117,7 @@ html { color-scheme: dark; scrollbar-color: #3a4352 #0b0b0c; scrollbar-width: th
   </section>
   <section data-campus-only>
     <h2>日报共享</h2>
-    <p class="desc">同学可在校园网点击分享链接，直接阅读你的最新日报。生成新邀请码会使旧链接失效。</p>
+    <p class="desc">邀请码只共享当前已保存主题的正式日报和历史。生成新邀请码会使旧链接失效。</p>
     <div class="inline">
       <button type="button" id="create_share">生成邀请码</button>
       <button type="button" id="revoke_share" hidden>撤销邀请码</button>
@@ -138,7 +138,6 @@ html { color-scheme: dark; scrollbar-color: #3a4352 #0b0b0c; scrollbar-width: th
       <button type="button" onclick="document.getElementById('profile_file').click()">导入配置文件</button>
       <input id="profile_file" type="file" accept=".json,application/json" hidden onchange="previewProfileFile(this)">
       <button id="apply_profile" type="button" hidden onclick="applyProfileFile()">确认导入</button>
-      <a data-campus-only id="profile_assistant_link" href="/profile-assistant/" target="_blank" rel="noopener noreferrer">打开检索配置助手</a>
     </div>
     <p class="desc">分享学科、检索规则、期刊和数据源设置。邮件、Webhook 和本机路径由各自设备管理。</p>
     <p id="profile_import_status" role="status" aria-live="polite"></p>
@@ -493,14 +492,20 @@ if(CAMPUS){
     document.getElementById('share_code_row').hidden=!data.code;
   }
   async function shareRequest(method){
+    if(method==='POST' && (!savedConfigVersion || !window.ndCanUpdateSearch())){
+      status.textContent='请先保存或重新加载设置，再生成邀请码。';
+      return;
+    }
     create.disabled=revoke.disabled=true;
     try{
-      const response=await fetch('/api/report-sharing',{method, cache:'no-store'});
+      const headers=method==='POST'?{'If-Match':savedConfigVersion}:{};
+      const response=await fetch('/api/report-sharing',{method, headers, cache:'no-store'});
+      if(response.status===409){status.textContent='设置已在其他页面修改，请重新加载后再生成邀请码。';return;}
       if(!response.ok) throw new Error();
       const data=await response.json();
       updateShare(data);
       status.textContent=method==='POST'?'已生成邀请码。':method==='DELETE'?'邀请码已撤销。':
-        data.legacy?'旧邀请码仍然有效。生成新邀请码后可复制链接，旧链接随即失效。':'';
+        data.legacy?'旧邀请码缺少有效的主题信息，请重新生成。':'';
     }catch(_){status.textContent='暂时无法更新日报共享，请重试。';}
     finally{create.disabled=revoke.disabled=false;}
   }

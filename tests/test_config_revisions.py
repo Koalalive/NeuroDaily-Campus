@@ -26,6 +26,13 @@ class ConfigRevisionTests(unittest.TestCase):
         self.addCleanup(folders.stop)
         self.client = TestClient(create_app(self.path))
 
+    def test_history_and_version_ids_have_database_bounds(self):
+        for row in ("0", str(2**63)):
+            for url in (f"/api/config/revisions/{row}", f"/api/config/revisions?before={row}",
+                        f"/api/history/{row}", f"/api/optimization?history_run_id={row}"):
+                with self.subTest(url=url):
+                    self.assertEqual(self.client.get(url).status_code, 422)
+
     def test_migrates_existing_file_and_restores_a_revision_with_current_etag(self):
         Path(self.path).write_text(json.dumps(self.config.to_dict()), encoding="utf-8")
         legacy = self.client.get("/api/config/revisions").json()["revisions"]

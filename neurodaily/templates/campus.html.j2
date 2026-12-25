@@ -73,7 +73,10 @@
       {% else %}
         <a class="button" href="/auth/login">使用 jAccount 登录</a>
       {% endif %}
-      <div class="auth-switch"><a href="/share">使用邀请码查看日报</a></div>
+      <nav class="auth-switch" aria-label="校园版帮助">
+        <a href="/help">使用帮助</a> · <a href="/share">使用邀请码查看日报</a>
+        {% if example_enabled %} · <a href="/share/example">示例日报</a>{% endif %}
+      </nav>
     </section>
   </main>
 </body>

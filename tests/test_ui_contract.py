@@ -35,7 +35,9 @@ class DesktopTabsTests(unittest.TestCase):
 
 class ResearchMapContractTests(unittest.TestCase):
     def test_curated_conferences_use_metadata_without_model_calls(self):
-        items = {item.title: item for item in conferences.fetch(DEFAULT_CONFIG())}
+        config = DEFAULT_CONFIG()
+        config.sources["conferences"]["retrieval_date_range"] = ["2026-11-23", "2026-11-24"]
+        items = {item.title: item for item in conferences.fetch(config)}
         chat = Mock()
         points = locate_items(items, chat=chat)["places"]
         self.assertTrue(items)

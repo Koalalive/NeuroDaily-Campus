@@ -1,9 +1,11 @@
 import json
+from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 from neurodaily.config import DEFAULT_CONFIG
+from neurodaily.campus_sandbox import geography_cache
 from neurodaily.digest import DigestResult
 from neurodaily.geography import locate_items
 from neurodaily.models import Item
@@ -27,6 +29,20 @@ def message(rows):
 
 
 class CampusGeographyTests(unittest.TestCase):
+    def test_worker_cache_is_private_to_the_account(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            alice = geography_cache(root / "alice")
+            bob = geography_cache(root / "bob")
+            self.assertEqual(alice, geography_cache(root / "alice"))
+            self.assertNotEqual(alice, bob)
+            (alice / "fixture").write_text("private")
+            self.assertFalse((bob / "fixture").exists())
+            third = root / "third"
+            third.mkdir()
+            (third / "cache").symlink_to(alice.parent, target_is_directory=True)
+            self.assertIsNone(geography_cache(third))
+
     @patch("neurodaily.sources.europe_pmc.last_author_metadata", return_value={})
     @patch("neurodaily.research_activity.locate_items", return_value={"places": []})
     @patch("neurodaily.api_billing.load_settings", return_value={"geo_enabled": False})
@@ -39,6 +55,9 @@ class CampusGeographyTests(unittest.TestCase):
         config.output["campus_report"] = "live"
         self.assertTrue(enrich_geography(result))
         locate.assert_called_once()
+        self.assertEqual(locate.call_args.kwargs["batch_size"], 16)
+        self.assertEqual(locate.call_args.kwargs["concurrency"], 2)
+        self.assertTrue(locate.call_args.kwargs["conserve_requests"])
         config.output["geo_enabled"] = False
         self.assertFalse(enrich_geography(result))
         locate.assert_called_once()
@@ -243,3 +262,51 @@ class GeographyTests(unittest.TestCase):
                             for call in chat.call_args_list))
         self.assertEqual(result["deferred"], ["24", "25"])
         self.assertEqual(result["unknown"], list(items))
+
+    def test_campus_reuses_identical_evidence_across_item_ids_and_runs(self, _):
+        quote = "The society held its congress in Lyon, France."
+        items = {str(index): Item(f"Congress report {index}", kind="news", summary=quote)
+                 for index in range(30)}
+        chat = Mock(return_value=message([{"id": "0", "country": "FR", "role": "event", "evidence": quote}]))
+        with TemporaryDirectory() as directory:
+            result = locate_items(items, chat=chat, cache_dir=directory, conserve_requests=True,
+                                  max_model_items=1, batch_size=16)
+            self.assertEqual(result["unknown"], [])
+            self.assertEqual([row["id"] for row in result["places"]], list(items))
+            self.assertEqual(len(json.loads(chat.call_args.args[0][1]["content"])), 1)
+            later = locate_items({"next": items["0"]}, chat=chat, cache_dir=directory, conserve_requests=True)
+            self.assertEqual(later["places"][0]["id"], "next")
+            chat.assert_called_once()
+
+    def test_campus_rate_limit_does_not_fall_back_to_individual_requests(self, _):
+        items = {str(index): Item(f"The association {index} hosted a meeting in France.", kind="news")
+                 for index in range(16)}
+        chat = Mock(side_effect=TimeoutError("model queue timed out"))
+        result = locate_items(items, chat=chat, batch_size=16, conserve_requests=True)
+        chat.assert_called_once()
+        self.assertEqual(result["deferred"], list(items))
+
+    def test_campus_truncated_batches_split_once(self, _):
+        def reply(messages, _tokens):
+            batch = json.loads(messages[1]["content"])
+            if len(batch) > 8:
+                return {"content": "[]", "finish_reason": "length"}
+            return message([{"id": row["id"], "country": "FR", "role": "event",
+                             "evidence": row["fields"][0]["text"]} for row in batch])
+
+        items = {str(index): Item(f"The association {index} hosted a meeting in France.", kind="news")
+                 for index in range(16)}
+        chat = Mock(side_effect=reply)
+        result = locate_items(items, chat=chat, batch_size=16, conserve_requests=True)
+        self.assertEqual(chat.call_count, 3)
+        self.assertEqual(result["unknown"], [])
+
+    def test_campus_batches_bound_utf8_input(self, _):
+        items = {str(index): Item(f"项目{index}在法国里昂举办" + "研究" * 45, kind="news")
+                 for index in range(16)}
+        chat = Mock(return_value=message([]))
+        with patch("neurodaily.geography._CAMPUS_BATCH_BYTES", 1200):
+            locate_items(items, chat=chat, batch_size=16, conserve_requests=True)
+        self.assertGreater(chat.call_count, 1)
+        self.assertTrue(all(len(call.args[0][1]["content"].encode("utf-8")) <= 1200
+                            for call in chat.call_args_list))

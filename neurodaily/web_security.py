@@ -6,12 +6,15 @@ from collections import deque
 from hashlib import sha256
 from hmac import compare_digest
 from time import monotonic
+from typing import Annotated
 from urllib.parse import urlsplit
 
+from pydantic import Field
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 
 BODY_LIMIT = 256 * 1024
+RowId = Annotated[int, Field(ge=1, le=2**63 - 1)]
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _WRITES = {"POST", "PUT", "PATCH", "DELETE"}
 _RATE_LIMITS = {"/api/ai/test": 6, "/api/push/test": 6, "/api/optimization/messages": 12, "/api/run": 12}

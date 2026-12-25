@@ -8,8 +8,10 @@ HOOK="$ROOT/.git/hooks/pre-commit"
 
 cat > "$HOOK" <<'HOOKEOF'
 #!/bin/sh
+set -e
 PY="$PWD/.venv/bin/python"
 [ -x "$PY" ] || PY=python3
+"$PY" scripts/check_secrets.py --staged
 "$PY" - <<'PYEOF'
 import re, subprocess, sys
 diff = subprocess.run(["git", "diff", "--cached", "-U0"], capture_output=True, text=True).stdout
@@ -24,7 +26,7 @@ for m in re.finditer(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+)", added):
 if re.search(r"sk-[A-Za-z0-9_-]{16,}", added):
     bad.append("<api-key>")
 if bad:
-    print("\u2716 pre-commit blocked: " + ", ".join(sorted(set(bad))), file=sys.stderr)
+    print("Commit blocked because a private address or key was detected.", file=sys.stderr)
     print("Use placeholders (you@example.com) or move secrets to gitignored files.", file=sys.stderr)
     sys.exit(1)
 PYEOF

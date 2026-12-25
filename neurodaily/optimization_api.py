@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse
 
 from .optimization import DEFAULT_ONLINE_REQUESTS, DEFAULT_ONLINE_SECONDS, LOG, Optimizer
 from .optimization_store import Conflict
+from .web_security import RowId
 
 
 class RequestBody(BaseModel):
@@ -28,10 +29,10 @@ class Message(RequestBody):
     online_requests: int = Field(default=DEFAULT_ONLINE_REQUESTS, ge=1, le=600)
     online_seconds: int = Field(default=DEFAULT_ONLINE_SECONDS, ge=1, le=900)
     model_max_tokens: int | None = Field(default=None, strict=True, ge=1)
-    use_report_feedback: StrictBool = False
+    use_report_feedback: StrictBool = True
     expected_base_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     expected_plan_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    history_run_id: int | None = Field(default=None, ge=1, le=2**63-1)
+    history_run_id: RowId | None = None
     source: str | None = Field(default=None, min_length=1, max_length=160)
     record: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
@@ -66,7 +67,8 @@ def router(optimizer: Optimizer | None = None, *, dependency=None):
         return JSONResponse(result, headers={"Cache-Control": "no-store", **(headers or {})})
 
     @api.get("")
-    def state(conversation_id: str | None = None, history_run_id: int | None = None, engine: Optimizer = Depends(dependency)):
+    def state(conversation_id: str | None = None, history_run_id: RowId | None = None,
+              engine: Optimizer = Depends(dependency)):
         return response(lambda: engine.state(conversation_id, history_run_id))
 
     @api.get("/status")
@@ -110,7 +112,7 @@ def router(optimizer: Optimizer | None = None, *, dependency=None):
     @api.post("/runs/{run_id}/{action}")
     def decide(run_id: str, action: str, payload: Decision | None = None, engine: Optimizer = Depends(dependency)):
         def operation():
-            if action not in {"accept", "reject", "resume", "reassess", "cancel", "rollback"}:
+            if action not in {"accept", "apply-draft", "reject", "resume", "reassess", "cancel", "rollback"}:
                 raise LookupError("Unknown optimisation action")
             updated = engine.command(run_id, action, payload.candidate_id if payload else None)
             return engine.state(updated["conversation_id"])
